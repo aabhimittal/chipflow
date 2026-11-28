@@ -227,7 +227,7 @@ def route(net, lib, pl, lef, rt, iters=40, log=None, track_assign=True) -> dict:
     # pin access: a free metal2 node inside the pin's metal1 shape, closest to its center, whose via1
     # is not one row from another net's via1 (cut spacing); else the nearest free node (off shape)
     owner = np.full(N, -1, np.int64)
-    pins = {}
+    pins, pin_of = {}, {}
     moved = off_shape = 0
 
     def clash(r, c, n):
@@ -271,6 +271,7 @@ def route(net, lib, pl, lef, rt, iters=40, log=None, track_assign=True) -> dict:
                 moved += best[0] > 0
             owner[best[1]] = n
             nodes.append(best[1])
+            pin_of.setdefault(n, []).append((p, int(best[1])))
         pins[n] = np.array(list(dict.fromkeys(nodes)), np.int64)
     # guides: the global route's gcells per net, dilated by one
     guide = {}
@@ -337,7 +338,7 @@ def route(net, lib, pl, lef, rt, iters=40, log=None, track_assign=True) -> dict:
         vhist[bad_v] += 1.0
         pres *= 1.5
         todo = [n for n in nets if over[sol[n][0]].any() or (len(sol[n][2]) and bad_v[tuple(sol[n][2].T)].any())]
-    return {"sol": sol, "pins": pins, "grid": (L, R, C), "track_assignment": ta_stats,
+    return {"sol": sol, "pins": pins, "pin_of": pin_of, "grid": (L, R, C), "track_assignment": ta_stats,
             "pin_access_moved": moved, "pin_off_shape": off_shape, "iterations": hist_log, **check(sol, pins, (L, R, C))}
 
 
@@ -439,4 +440,65 @@ def def_wires(det) -> dict:
             x, y = xy(int(v))
             pieces.append(f"metal1 ( {x} {y} ) {PIN_VIA}")
         out[n] = pieces
+    return out
+
+
+def extract(det, net, lib, lef) -> dict:
+    """Parasitics of the detailed wires, for chipflow.sta (parasitics=...): per net its wire
+    capacitance and the Elmore delay from the driver pin to each sink pin over the routed tree.
+
+    Per layer: R = sheet resistance / width, C = area cap * width + 2 * edge cap (tech LEF); each
+    wire piece is a pi segment (half its C at each end); vias are their LEF cut resistance, and a
+    via1 joins each pin to its metal2 node. shortcut: the LEF has no coupling capacitance between
+    neighbouring wires, so C is a lower bound; a field solver or coupling tables would add it."""
+    rc = lef["rc"]
+    L, R, C = det["grid"]
+    r_um = [rc[x]["rpersq"] / rc[x]["width"] for x in LAYERS]                           # ohm / um
+    c_um = [(rc[x]["cpersq"] * rc[x]["width"] + 2 * rc[x]["edgecap"]) * 1000 for x in LAYERS]   # fF / um
+    r_via = [rc[f"via{l + 2}"]["resistance"] for l in range(L - 1)]
+    r_pin = rc["via1"]["resistance"]
+    io = net.io
+    drv, _ = net.drivers_sinks(lib)
+    out = {}
+    for n, (nodes, edges, *_) in det["sol"].items():
+        adj = {}
+        wire_c = 0.0
+        node_c = {}
+        for u, v in edges.tolist():
+            lu, lv = u // (R * C), v // (R * C)
+            if lu == lv:
+                ln = DY * int(STRIDE[lu]) if VERT[lu] else DX * int(STRIDE[lu])
+                res, cap = r_um[lu] * ln, c_um[lu] * ln
+            else:
+                res, cap = r_via[min(lu, lv)], 0.0
+            wire_c += cap
+            node_c[u] = node_c.get(u, 0.0) + cap / 2
+            node_c[v] = node_c.get(v, 0.0) + cap / 2
+            adj.setdefault(u, []).append((v, res))
+            adj.setdefault(v, []).append((u, res))
+        sinks = []
+        for p, v in det["pin_of"][n]:
+            if p == drv.get(n):
+                root = v
+                continue
+            cp = (io["output_load"].get(p[1], 0.0) if io else 2.0) if p[0] == "port" else lib[net.cells[p[0]][1]].pins[p[1]].cap
+            node_c[v] = node_c.get(v, 0.0) + cp      # the pin's load hangs on its node (via1 resistance added below)
+            sinks.append((p, v, cp))
+        order, parent, pres = [root], {root: (None, 0.0)}, 0
+        while pres < len(order):                     # breadth-first from the driver over the routed tree
+            u = order[pres]
+            pres += 1
+            for v, res in adj.get(u, ()):
+                if v not in parent:
+                    parent[v] = (u, res)
+                    order.append(v)
+        down = {v: node_c.get(v, 0.0) for v in order}
+        for v in reversed(order[1:]):
+            down[parent[v][0]] += down[v]
+        delay = {root: 0.0}
+        for v in order[1:]:
+            u, res = parent[v]
+            delay[v] = delay[u] + res * down[v] * 1e-6          # ohm * fF = 1e-6 ns
+        out[n] = {"cap_fF": wire_c,
+                  "delay": {p: delay[v] + r_pin * cp * 1e-6 for p, v, cp in sinks}}
     return out

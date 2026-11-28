@@ -360,6 +360,13 @@ def test_detailed_routing_is_short_free_connected_and_on_track(lib, tmp_path):
     other = next(m for m in sorted(sol) if m != k)
     near = dict(sol) | {other: (np.r_[sol[other][0], extra[0]], np.r_[sol[other][1], extra], sol[other][2])}
     assert detail.check(near, pins, det["grid"])["via_spacing"] >= 1
+    par = detail.extract(det, net, lib, lef)                 # parasitics from the wires: both engines agree
+    assert set(par) == set(sol) and all(v["cap_fF"] > 0 and min(v["delay"].values(), default=0) >= 0 for v in par.values())
+    keys = ("wns_ns", "tns_ns", "whs_ns", "slack_by_endpoint", "net_slack", "critical_path")
+    a_, b_ = (sta.analyze(net, lib, 2.0, pl, lef["macros"], rt["net_len"], engine=e, parasitics=par) for e in ("py", "vec"))
+    assert all(a_[k] == b_[k] for k in keys)
+    model_c = sum(pdk.WIRE_C_FF_UM * rt["net_len"].get(n, 0.0) for n in par)
+    assert 0.2 * model_c < sum(v["cap_fF"] for v in par.values()) < model_c   # no coupling C in the LEF: below the model
     out = tmp_path / "routed.def"
     layout.write_def(out, net, pl, lef, detail.def_wires(det), lib)
     text = out.read_text()

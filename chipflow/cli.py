@@ -194,10 +194,15 @@ def flow(a):
     if a.detail:   # track assignment + detailed routing on the metal tracks (not timed: global lengths are)
         log("      track assignment + detailed routing")
         det = detail.route(net, lib, pl, lef, rt, log=log)
-        rep["detail"] = {k: v for k, v in det.items() if k not in ("sol", "pins", "grid")}
+        rep["detail"] = {k: v for k, v in det.items() if k not in ("sol", "pins", "pin_of", "grid")}
         wires = detail.def_wires(det)
         log(f"      detailed: {det['nets']} nets, {det['shorts']} shorts, {det['opens']} opens, {det['off_track']} off-track, "
+            f"{det['via_spacing']} cut-spacing, {det['pin_off_shape']} pins off-shape; "
             f"{sum(det['wirelength_um'].values()):.0f} um, {sum(det['vias'].values())} vias")
+        t_det = sta.analyze(net, lib, a.clock_ns, pl, lef["macros"], rt["net_len"], parasitics=detail.extract(det, net, lib, lef))
+        rep["sta_detailed"] = _summary(t_det)
+        log(f"      timing on extracted wires: WNS {t_det['wns_ns']:+.3f} ns, fmax {t_det['fmax_mhz']} MHz, WHS {t_det['whs_ns']:+.3f} ns "
+            f"(global wire model: fmax {t_rt['fmax_mhz']} MHz; LEF caps have no coupling, so this is optimistic)")
 
     log("[8/8] outputs")
     layout.write_def(out / "placed.def", net, pl, lef, wires, lib)

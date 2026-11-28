@@ -239,6 +239,14 @@ def load_lef(tech: str | None = None, macros: str | None = None) -> dict:
             cur = layers.setdefault(w[1], {})
         elif cur is not None and w[0] in ("PITCH", "DIRECTION") and len(w) >= 2:
             cur[w[0].lower()] = float(w[1]) if w[0] == "PITCH" else w[1]
+        elif cur is not None and w[0] == "WIDTH" and len(w) == 3:          # not the SPACINGTABLE rows
+            cur["width"] = float(w[1])
+        elif cur is not None and w[0] == "RESISTANCE":                     # RPERSQ for metals, per cut for vias
+            cur["rpersq" if w[1] == "RPERSQ" else "resistance"] = float(w[-2] if w[-1] == ";" else w[-1])
+        elif cur is not None and w[0] == "CAPACITANCE" and w[1] == "CPERSQDIST":
+            cur["cpersq"] = float(w[2])                                    # pF / um^2
+        elif cur is not None and w[0] == "EDGECAPACITANCE":
+            cur["edgecap"] = float(w[1])                                   # pF / um
         elif w[0] == "SITE":
             cur = None
         elif w[0] == "SIZE" and site is None:
@@ -265,4 +273,5 @@ def load_lef(tech: str | None = None, macros: str | None = None) -> dict:
                 m.rects.setdefault(pin, []).append((x0, y0, x1, y1))
         elif w[0] == "END" and len(w) > 1 and w[1] == pin:
             mpin = False
-    return {"layers": {k: v for k, v in layers.items() if "pitch" in v}, "site": site, "macros": out}
+    return {"layers": {k: v for k, v in layers.items() if "pitch" in v}, "site": site, "macros": out,
+            "rc": {k: v for k, v in layers.items() if "rpersq" in v or "resistance" in v}}
