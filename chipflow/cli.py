@@ -200,7 +200,22 @@ def flow(a):
         log(f"      detailed: {det['nets']} nets, {det['shorts']} shorts, {det['opens']} opens, {det['off_track']} off-track, "
             f"{det['via_spacing']} cut-spacing, {det['pin_off_shape']} pins off-shape; "
             f"{sum(det['wirelength_um'].values()):.0f} um, {sum(det['vias'].values())} vias")
-        t_det = sta.analyze(net, lib, a.clock_ns, pl, lef["macros"], rt["net_len"], parasitics=detail.extract(det, net, lib, lef))
+        par = detail.extract(det, net, lib, lef)
+        t_det = sta.analyze(net, lib, a.clock_ns, pl, lef["macros"], rt["net_len"], parasitics=par)
+        if a.size and t_det["wns_ns"] < 0:   # ECO: resize in place on extracted timing, reroute only the touched nets
+            eco, cells = size.eco_resize(net, lib, lef, pl, a.clock_ns, par, rt["net_len"], log=log)
+            touched = {n for c in cells for n in net.pins[c].values() if n in det["sol"]}
+            if cells:
+                det = detail.route(net, lib, pl, lef, rt, base=det, changed_nets=touched)
+                wires = detail.def_wires(det)
+                rep["detail"] = {k: v for k, v in det.items() if k not in ("sol", "pins", "pin_of", "grid")}
+                par = detail.extract(det, net, lib, lef)
+                t_det = sta.analyze(net, lib, a.clock_ns, pl, lef["macros"], rt["net_len"], parasitics=par)
+            rep["eco"] = eco | {"nets_rerouted": len(touched), "wns_reextracted_ns": t_det["wns_ns"],
+                                "shorts": det["shorts"], "opens": det["opens"], "via_spacing": det["via_spacing"]}
+            log(f"      ECO: {eco['cells_resized']} cells upsized in place, {len(touched)} nets rerouted; extracted WNS "
+                f"{eco['wns_before_ns']:+.3f} -> {t_det['wns_ns']:+.3f} ns; {det['shorts']} shorts, {det['opens']} opens")
+            rep["verify_eco"], _ = simulate("re-verified after the ECO")
         rep["sta_detailed"] = _summary(t_det)
         log(f"      timing on extracted wires: WNS {t_det['wns_ns']:+.3f} ns, fmax {t_det['fmax_mhz']} MHz, WHS {t_det['whs_ns']:+.3f} ns "
             f"(global wire model: fmax {t_rt['fmax_mhz']} MHz; coupling {detail.extract.coupling_fF:.0f} fF of the extracted C)")

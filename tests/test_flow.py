@@ -373,3 +373,35 @@ def test_detailed_routing_is_short_free_connected_and_on_track(lib, tmp_path):
     layout.write_def(out, net, pl, lef, detail.def_wires(det), lib)
     text = out.read_text()
     assert text.count("+ ROUTED") == det["nets"] and "via2_8" in text and "via1_4" in text and "END NETS" in text
+
+
+def test_eco_resizes_in_place_and_reroutes_only_touched_nets(lib, tmp_path):
+    from chipflow import buffer, detail
+    p = {"N": 2, "REG_IN": 1}
+    net, _ = synth.synthesize([designs.DESIGN_DIR / "systolic_array.v"], "systolic_array", p, tmp_path)
+    lef, m = pdk.load_lef(), pdk.load_lef()["macros"]
+    net.io = sdc.budget(net, 0.6, "BUF_X4", 4.0)
+    pl = place.place(net, lib, lef)
+    buffer.cts(net, lib, lef, pl)
+    buffer.repair_design(net, lib, lef, pl, 2.0)
+    rt = route.route(net, lib, pl, lef)
+    det = detail.route(net, lib, pl, lef, rt)
+    par = detail.extract(det, net, lib, lef)
+    T = round(1000 / sta.analyze(net, lib, 2.0, pl, m, rt["net_len"], parasitics=par)["fmax_mhz"] - 0.05, 3)
+    before = sta.analyze(net, lib, T, pl, m, rt["net_len"], parasitics=par)["wns_ns"]
+    x0 = pl.x.copy()
+    r, cells = size.eco_resize(net, lib, lef, pl, T, par, rt["net_len"])
+    moved = np.flatnonzero(pl.x != x0)
+    assert cells and set(moved) <= cells                       # only resized cells may shift, inside their row gap
+    for row in np.unique(pl.y):                                # still legal: no overlaps
+        i = np.where(pl.y == row)[0]
+        o = np.argsort(pl.x[i])
+        assert np.all(pl.x[i][o][1:] >= pl.x[i][o][:-1] + pl.w[i][o][:-1] - 1e-6)
+    touched = {n for c in cells for n in net.pins[c].values() if n in det["sol"]}
+    det2 = detail.route(net, lib, pl, lef, rt, base=det, changed_nets=touched)
+    assert det2["shorts"] == det2["opens"] == det2["off_track"] == det2["via_spacing"] == det2["pin_off_shape"] == 0
+    kept = [n for n in det["sol"] if n not in touched]
+    assert sum(np.array_equal(det["sol"][n][1], det2["sol"][n][1]) for n in kept) > 0.9 * len(kept)
+    after = sta.analyze(net, lib, T, pl, m, rt["net_len"], parasitics=detail.extract(det2, net, lib, lef))["wns_ns"]
+    assert after > before + 0.03                               # most of the 50 ps recovered on re-extracted wires
+    assert designs.systolic_tb(sim.Simulator(net, lib), p, np.random.default_rng(0))["mismatches"] == 0
