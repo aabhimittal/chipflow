@@ -366,7 +366,9 @@ def test_detailed_routing_is_short_free_connected_and_on_track(lib, tmp_path):
     a_, b_ = (sta.analyze(net, lib, 2.0, pl, lef["macros"], rt["net_len"], engine=e, parasitics=par) for e in ("py", "vec"))
     assert all(a_[k] == b_[k] for k in keys)
     model_c = sum(pdk.WIRE_C_FF_UM * rt["net_len"].get(n, 0.0) for n in par)
-    assert 0.2 * model_c < sum(v["cap_fF"] for v in par.values()) < model_c   # no coupling C in the LEF: below the model
+    ground = sum(v["cap_fF"] for v in detail.extract(det, net, lib, lef, coupling=False).values())
+    assert 0.2 * model_c < ground < model_c                  # LEF capacitance alone: below the model
+    assert ground < sum(v["cap_fF"] for v in par.values()) < 2 * ground      # neighbour coupling adds, at most doubles
     out = tmp_path / "routed.def"
     layout.write_def(out, net, pl, lef, detail.def_wires(det), lib)
     text = out.read_text()

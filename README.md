@@ -81,8 +81,8 @@ times at 625 MHz instead of 645: the uncertainty alone, as 1.549 + 0.050 ns = 1.
 | Critical path | 29 stages, register → signed multiplier → adder → accumulator | 33 stages, issue register → buffer trees → decode → register-file read → ALU |
 | Power at the target clock | 4.18 mW | 5.00 mW |
 | Runtime, whole flow | 11 s | 29 s |
-| Detailed routing (`--detail`) | 13,078 nets on metal2–6: **0 shorts, 0 opens, 0 cut-spacing**, all pins inside their shapes; 140.0 mm, 110k vias; flow 54 s | 12,038 nets: **0 shorts, 0 opens, 0 cut-spacing**, 29 pins off-shape; 201.5 mm, 126k vias; flow 145 s |
-| Timing on extracted wires (no coupling C) | 666.3 MHz (global wire model 645.4) | 544.9 MHz (503.4) |
+| Detailed routing (`--detail`) | 13,078 nets on metal2–6: **0 shorts, 0 opens, 0 cut-spacing**, all pins inside their shapes; 140.0 mm, 110k vias; flow 54 s | 12,038 nets: **0 shorts, 0 opens, 0 cut-spacing**, all pins inside their shapes; 201.5 mm, 125k vias; flow 150 s |
+| Timing on extracted wires (with neighbour coupling) | 644.7 MHz (global wire model 645.4) | 505.5 MHz (503.4) |
 
 Before I/O constraints the ports were ideal (arrival 0, infinite drive), which reported 651 / 587 MHz.
 The systolic array loses only 1% once its inputs are registered. SIMT's 587 MHz relied on
@@ -161,6 +161,10 @@ Red is the post-route critical path.
 - **An area that was read after the undo.** The lookahead's judge reported each candidate's area
   after putting the netlist back, so post-route sizing was missing from it; an assertion that the
   adopted state's area equals the judged one failed on SIMT 1.8 ns and pointed straight at it.
+- **A wire model that turned out right.** Extraction without coupling made timing on the detailed
+  wires look 3–8% faster than the global model. Adding sidewall coupling between neighbouring
+  tracks (about half of all wire capacitance) brought the two within 0.5% on both designs: the
+  global model's 0.104 fF/µm had been including coupling all along.
 - **A float32 that was part of the result.** Moving placement's tensors to a configurable device
   changed SIMT from 503.4 to 500.1 MHz. The core-bound clamps had always wrapped Python floats in
   `torch.tensor(x)`, which is float32 by default; writing the bounds as float64 moved cells at the
@@ -186,15 +190,15 @@ Red is the post-route critical path.
 - **Detailed routing is an on-grid model, and opt-in.** Wires sit on a 0.19 × 0.14 µm grid in each
   layer's preferred direction (metal4–6 on every second line, so their 0.14 µm spacing holds;
   that leaves about a quarter of metal4/6 tracks unused). Checked: shorts, opens, wires off their
-  tracks, cut spacing (all clean on both designs), and pin access inside the metal1 pin shape (all
-  on 4×4; 29 of ~40k pins on SIMT fall back to the nearest free node because every grid point in
-  their shape is taken or too close to a neighbour's via1). The Nangate45 LEF has no minimum-area
+  tracks, cut spacing, and pin access inside the metal1 pin shape (all clean on both designs; pins
+  with the fewest legal points choose first, which took SIMT from 29 off-shape pins to none). The Nangate45 LEF has no minimum-area
   rule; end-of-line rules are not modeled. Tie-cell nets (one `LOGIC0/1` per design) are not
   routed. It takes about 4× the rest of the flow, so it is off unless `--detail` is given.
-- **Extracted capacitance has no coupling.** The LEF gives area and fringe capacitance to the
-  substrate only, so wires extract at about half the global model's capacitance and timing on
-  extracted wires reads 3–8% faster than on the model. A coupling model (neighbour spacing on the
-  track grid) would close most of that gap.
+- **Coupling is a parallel-plate estimate.** The LEF has area and fringe capacitance only; the
+  extractor adds ε₀·3.9·thickness/spacing per µm for each neighbouring track used by another net
+  (silicon dioxide, quiet neighbours, no fringe to neighbours or other layers). With it, timing on
+  extracted wires agrees with the global wire model within 0.5% (without it: 3–8% fast). There is
+  no timing repair after detailed routing: resizing would move cells and need an ECO reroute.
 - **GPU placement is untested.** `--device cuda` moves global placement's tensors to the GPU, but
   this repository has only been run on CPU; timing and routing have no GPU path.
 - **Clock tree is geometric, not skew-balanced, on purpose.** Median bisection leaves
@@ -230,9 +234,8 @@ Red is the post-route critical path.
 
 ## Roadmap
 
-1. Coupling capacitance from neighbouring tracks in extraction, then timing repair on extracted wires.
-2. Pin access that reassigns crowded pins (SIMT's 29 off-shape pins) instead of first-come order.
-3. Validate `--device cuda` on a GPU, then GPU kernels for timing and routing if placement alone
+1. ECO: resize on extracted timing and reroute only the touched nets.
+2. Validate `--device cuda` on a GPU, then GPU kernels for timing and routing if placement alone
    does not carry designs above 100k cells.
 
 ## License

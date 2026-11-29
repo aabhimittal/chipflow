@@ -245,6 +245,8 @@ def load_lef(tech: str | None = None, macros: str | None = None) -> dict:
             cur["rpersq" if w[1] == "RPERSQ" else "resistance"] = float(w[-2] if w[-1] == ";" else w[-1])
         elif cur is not None and w[0] == "CAPACITANCE" and w[1] == "CPERSQDIST":
             cur["cpersq"] = float(w[2])                                    # pF / um^2
+        elif cur is not None and w[0] == "THICKNESS":
+            cur["thickness"] = float(w[1])                                 # um
         elif cur is not None and w[0] == "EDGECAPACITANCE":
             cur["edgecap"] = float(w[1])                                   # pF / um
         elif w[0] == "SITE":
