@@ -85,7 +85,7 @@ def flow(a):
     rep["verify"], s = simulate("synthesized netlist")
 
     log("[3/8] floorplan + global placement + legalization")
-    pl = place.place(net, lib, lef, util=a.util, seed=a.seed, log=log)
+    pl = place.place(net, lib, lef, util=a.util, seed=a.seed, log=log, device=a.device)
     rep["place"] = {k: v for k, v in pl.stats.items() if k != "gp_hist"}
     log(f"      core {pl.stats['core_um']} um, HPWL {pl.stats['hpwl_um']:.0f} um, legalization moved {pl.stats['legal_disp_avg_um']} um avg")
     t_pl = sta.analyze(net, lib, a.clock_ns, pl, lef["macros"], hold=False)
@@ -93,7 +93,8 @@ def flow(a):
     if a.timing_driven:  # weight near-critical nets, re-place from the current solution
         weights = place.timing_weights(t_pl, a.clock_ns)
         log(f"      fmax {t_pl['fmax_mhz']} MHz; timing-driven re-placement weighting {len(weights)} nets")
-        pl = place.place(net, lib, lef, util=a.util, seed=a.seed, init=np.stack([pl.x + pl.w / 2, pl.y + pl.h / 2], 1), net_weight=weights)
+        pl = place.place(net, lib, lef, util=a.util, seed=a.seed, init=np.stack([pl.x + pl.w / 2, pl.y + pl.h / 2], 1), net_weight=weights,
+                         device=a.device)
         rep["place"] = {k: v for k, v in pl.stats.items() if k != "gp_hist"} | {"timing_driven_nets": len(weights)}
 
     log("[4/8] clock tree, design-rule repair, timing repair, hold")
@@ -125,7 +126,7 @@ def flow(a):
             rounds += 1
             f = route.inflation(pl, rt["grid_obj"])
             log(f"      overflow {rt['overflow']}: routability round {rounds}, inflating {int((f > 1).sum())} cells and re-placing")
-            pl = place.place(net, lib, lef, util=a.util, seed=a.seed, init=np.stack([pl.x + pl.w / 2, pl.y + pl.h / 2], 1),
+            pl = place.place(net, lib, lef, util=a.util, seed=a.seed, device=a.device, init=np.stack([pl.x + pl.w / 2, pl.y + pl.h / 2], 1),
                              inflate=f, net_weight=weights)
             rt = route.route(net, lib, pl, lef)
         if rounds:
@@ -194,10 +195,15 @@ def flow(a):
     if a.detail:   # track assignment + detailed routing on the metal tracks (not timed: global lengths are)
         log("      track assignment + detailed routing")
         det = detail.route(net, lib, pl, lef, rt, log=log)
-        rep["detail"] = {k: v for k, v in det.items() if k not in ("sol", "pins", "grid")}
+        rep["detail"] = {k: v for k, v in det.items() if k not in ("sol", "pins", "pin_of", "grid")}
         wires = detail.def_wires(det)
         log(f"      detailed: {det['nets']} nets, {det['shorts']} shorts, {det['opens']} opens, {det['off_track']} off-track, "
+            f"{det['via_spacing']} cut-spacing, {det['pin_off_shape']} pins off-shape; "
             f"{sum(det['wirelength_um'].values()):.0f} um, {sum(det['vias'].values())} vias")
+        t_det = sta.analyze(net, lib, a.clock_ns, pl, lef["macros"], rt["net_len"], parasitics=detail.extract(det, net, lib, lef))
+        rep["sta_detailed"] = _summary(t_det)
+        log(f"      timing on extracted wires: WNS {t_det['wns_ns']:+.3f} ns, fmax {t_det['fmax_mhz']} MHz, WHS {t_det['whs_ns']:+.3f} ns "
+            f"(global wire model: fmax {t_rt['fmax_mhz']} MHz; LEF caps have no coupling, so this is optimistic)")
 
     log("[8/8] outputs")
     layout.write_def(out / "placed.def", net, pl, lef, wires, lib)
@@ -227,6 +233,7 @@ def main(argv=None):
     f.add_argument("--timing-driven", action=argparse.BooleanOptionalAction, default=True, help="re-place with critical nets weighted")
     f.add_argument("--size", action=argparse.BooleanOptionalAction, default=True, help="upsize cells when timing fails")
     f.add_argument("--cts", action=argparse.BooleanOptionalAction, default=True, help="build a clock tree, check and fix hold")
+    f.add_argument("--device", default="cpu", help="torch device for global placement (cuda on a GPU machine; untested here)")
     f.add_argument("--detail", action=argparse.BooleanOptionalAction, default=False,
                    help="track assignment + detailed routing on metal2-6, wires in the DEF (about 4x the flow's runtime)")
     f.add_argument("--useful-skew", action=argparse.BooleanOptionalAction, default=True,

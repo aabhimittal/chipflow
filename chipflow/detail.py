@@ -37,6 +37,10 @@ STRIDE = np.array([1, 1, 2, 2, 2], np.int64)
 VIAS = ("via2_8", "via3_2", "via4_0", "via5_0")   # between LAYERS[l] and LAYERS[l + 1]
 PIN_VIA = "via1_4"
 DX, DY, VIA_COST = 0.19, 0.14, 0.5               # um; a via costs like 0.5 um of wire
+# cut spacing: via1 0.08, via2/3 0.09, via4/5 0.16 um. Cuts one grid row apart (0.14 um; 0.28 on the
+# stride-2 layers) violate it for via1, via2, via4, via5; column neighbours (0.19+ um) never do.
+VSTRIDE = np.array([1, 2, 2, 2], np.int64)       # via2..via5 sites: rows/columns usable by both layers
+VIA_ADJ = np.array([1, 0, 1, 1], np.int64)       # 1: a cut one site above or below is too close
 
 
 @numba.njit(cache=True)
@@ -45,7 +49,7 @@ def _node(l, r, c, R, C):
 
 
 @numba.njit(cache=True)
-def _route_net(pins, allowed, colg, rowg, pref, owner, net_id, occ, hist, pres, R, C, stamp, mark, seen, tmark, dist, prev):
+def _route_net(pins, allowed, colg, rowg, pref, owner, net_id, occ, hist, vocc, vhist, pres, R, C, stamp, mark, seen, tmark, dist, prev):
     """Grow a tree over `pins` (node ids, first is the root). Returns (ok, nodes, edges).
     mark / seen / tmark are per-node stamps (assigned track, visited in this search, in the tree),
     so nothing is cleared between searches."""
@@ -56,6 +60,7 @@ def _route_net(pins, allowed, colg, rowg, pref, owner, net_id, occ, hist, pres, 
     tree = [pins[0]]
     tmark[pins[0]] = s_net
     edges = []
+    added = []                                       # this net's cuts, counted as soon as they exist
     r0, c0 = (pins[0] // C) % R, pins[0] % C
     bb = np.array([r0, r0, c0, c0])                  # the tree's bounding box (rows, columns), for A*
     for k in range(1, len(pins)):
@@ -100,6 +105,23 @@ def _route_net(pins, allowed, colg, rowg, pref, owner, net_id, occ, hist, pres, 
                 if owner[v] >= 0 and owner[v] != net_id:
                     continue
                 w = base * (1.0 + hist[v]) * (1.0 + pres * occ[v])
+                if l2 != l:                          # a cut: other nets' cuts one site away are too close
+                    lv, sv = min(l, l2), VSTRIDE[min(l, l2)]
+                    near = 0.0
+                    if VIA_ADJ[lv] == 1 and u != src:
+                        # a one-site jog (cut, one step along this track, cut back) puts this path's own
+                        # two cuts one site apart: not allowed
+                        p1 = prev[u]
+                        if p1 >= 0 and p1 // (R * C) == l and p1 % C == c and abs((p1 // C) % R - r) == sv:
+                            p2 = prev[p1] if p1 != src else -1
+                            if p2 >= 0 and p2 // (R * C) == l2 and p2 % C == c and (p2 // C) % R == (p1 // C) % R:
+                                continue
+                    if VIA_ADJ[lv] == 1:
+                        if r - sv >= 0:
+                            near += vocc[lv, r - sv, c]
+                        if r + sv < R:
+                            near += vocc[lv, r + sv, c]
+                    w *= (1.0 + vhist[lv, r, c]) * (1.0 + pres * near)
                 if mark[v] == s_net:
                     w *= 0.5
                 nd = d + w
@@ -111,11 +133,18 @@ def _route_net(pins, allowed, colg, rowg, pref, owner, net_id, occ, hist, pres, 
                     h = 0.5 * (DX * max(0, bb[2] - c2, c2 - bb[3]) + DY * max(0, bb[0] - r2, r2 - bb[1]))
                     heapq.heappush(heap, (nd + h, nd, v))
         if goal < 0:
+            for lv, rr, cc in added:                 # undo this net's cuts before giving up
+                vocc[lv, rr, cc] -= 1
             return False, np.zeros(0, np.int64), np.zeros((0, 2), np.int64)
         v = goal
         while v != src:
             u = prev[v]
             edges.append((u, v))
+            lu, lw = u // (R * C), v // (R * C)
+            if lu != lw:                             # later connections of this net see its own cuts
+                site = (min(lu, lw), (u // C) % R, u % C)
+                vocc[site] += 1
+                added.append(site)
             if tmark[u] != s_net:
                 tmark[u] = s_net
                 tree.append(u)
@@ -195,10 +224,15 @@ def route(net, lib, pl, lef, rt, iters=40, log=None, track_assign=True) -> dict:
     colg = np.minimum(((np.arange(C) + 0.5) * DX / g).astype(np.int64), gx_n - 1)
     rowg = np.minimum(((np.arange(R) + 0.5) * DY / g).astype(np.int64), gy_n - 1)
     drv, sinks = net.drivers_sinks(lib)
-    # pin access: nearest free metal2 node (other nets' pins are reserved)
+    # pin access: a free metal2 node inside the pin's metal1 shape, closest to its center, whose via1
+    # is not one row from another net's via1 (cut spacing); else the nearest free node (off shape)
     owner = np.full(N, -1, np.int64)
-    pins = {}
-    moved = 0
+    pins, pin_of = {}, {}
+    moved = off_shape = 0
+
+    def clash(r, c, n):
+        return any(0 <= rr < R and owner[_node(0, rr, c, R, C)] not in (-1, n) for rr in (r - 1, r + 1))
+
     for n in range(net.n_nets):
         ps = ([drv[n]] if n in drv else []) + sinks[n]
         if len(ps) < 2 or n in net.const:
@@ -208,21 +242,36 @@ def route(net, lib, pl, lef, rt, iters=40, log=None, track_assign=True) -> dict:
             x, y = pl.io[(p[1], p[2])] if p[0] == "port" else pl.pin_xy(p[0], p[1], macros, net.cells[p[0]][1])
             c0, r0 = min(C - 1, max(0, int(round(x / DX - 0.5)))), min(R - 1, max(0, int(round(y / DY - 0.5))))
             best = None
-            for rad in range(0, 6):
-                for dr in range(-rad, rad + 1):
-                    for dc in range(-rad, rad + 1):
-                        if max(abs(dr), abs(dc)) != rad:
-                            continue
-                        r, c = r0 + dr, c0 + dc
-                        if 0 <= r < R and 0 <= c < C:
+            if p[0] != "port":
+                cell, typ = p[0], net.cells[p[0]][1]
+                for rx0, ry0, rx1, ry1 in macros[typ].rects.get(p[1], []):
+                    if pl.flip[cell]:
+                        ry0, ry1 = pl.h[cell] - ry1, pl.h[cell] - ry0
+                    X0, X1, Y0, Y1 = pl.x[cell] + rx0, pl.x[cell] + rx1, pl.y[cell] + ry0, pl.y[cell] + ry1
+                    for c in range(max(0, int(np.ceil(X0 / DX - 0.5))), min(C - 1, int(np.floor(X1 / DX - 0.5))) + 1):
+                        for r in range(max(0, int(np.ceil(Y0 / DY - 0.5))), min(R - 1, int(np.floor(Y1 / DY - 0.5))) + 1):
                             v = _node(0, r, c, R, C)
-                            if owner[v] in (-1, n) and (best is None or (dc * dc + dr * dr) < best[0]):
-                                best = (dc * dc + dr * dr, v)
-                if best:
-                    break
+                            dd = ((c + 0.5) * DX - x) ** 2 + ((r + 0.5) * DY - y) ** 2
+                            if owner[v] in (-1, n) and not clash(r, c, n) and (best is None or dd < best[0]):
+                                best = (dd, v)
+                off_shape += best is None
+            if best is None:
+                for rad in range(0, 8):
+                    for dr in range(-rad, rad + 1):
+                        for dc in range(-rad, rad + 1):
+                            if max(abs(dr), abs(dc)) != rad:
+                                continue
+                            r, c = r0 + dr, c0 + dc
+                            if 0 <= r < R and 0 <= c < C:
+                                v = _node(0, r, c, R, C)
+                                if owner[v] in (-1, n) and not clash(r, c, n) and (best is None or (dc * dc + dr * dr) < best[0]):
+                                    best = (dc * dc + dr * dr, v)
+                    if best:
+                        break
+                moved += best[0] > 0
             owner[best[1]] = n
-            moved += best[0] > 0
             nodes.append(best[1])
+            pin_of.setdefault(n, []).append((p, int(best[1])))
         pins[n] = np.array(list(dict.fromkeys(nodes)), np.int64)
     # guides: the global route's gcells per net, dilated by one
     guide = {}
@@ -255,6 +304,7 @@ def route(net, lib, pl, lef, rt, iters=40, log=None, track_assign=True) -> dict:
         return m
 
     occ, hist = np.zeros(N, np.float64), np.zeros(N, np.float64)
+    vocc, vhist = np.zeros((L - 1, R, C)), np.zeros((L - 1, R, C))
     stamp, mark, seen, tmark = np.zeros(2, np.int64), np.zeros(N, np.int64), np.zeros(N, np.int64), np.zeros(N, np.int64)
     dist, prev = np.zeros(N), np.zeros(N, np.int64)
     sol, grow = {}, {n: 1 for n in pins}
@@ -265,28 +315,51 @@ def route(net, lib, pl, lef, rt, iters=40, log=None, track_assign=True) -> dict:
         for n in todo:
             if n in sol:
                 occ[sol[n][0]] -= 1
+                np.add.at(vocc, tuple(sol[n][2].T), -1)
             ok = False
             while not ok:
                 ok, nodes, edges = _route_net(pins[n], mask(n, grow[n]), colg, rowg, pref.get(n, empty), owner, n,
-                                              occ, hist, pres, R, C, stamp, mark, seen, tmark, dist, prev)
+                                              occ, hist, vocc, vhist, pres, R, C, stamp, mark, seen, tmark, dist, prev)
                 if not ok:
                     if grow[n] == -1:
                         raise RuntimeError(f"net {n}: pins not connectable even over the whole die")
                     grow[n] = -1 if grow[n] >= 3 else grow[n] + 1
             occ[nodes] += 1
-            sol[n] = (nodes, edges)
+            sol[n] = (nodes, edges, _via_sites(edges, R, C))   # the kernel already counted its cuts in vocc
         over = occ > 1
-        shorts = int(over.sum())
-        hist_log.append((it, len(todo), shorts))
+        bad_v = _via_conflicts(vocc > 0)
+        shorts, vconf = int(over.sum()), int(bad_v.sum())
+        hist_log.append((it, len(todo), shorts, vconf))
         if log:
-            log(f"  detail iter {it:2d}  nets routed {len(todo):5d}  shared nodes {shorts}")
-        if not shorts:
+            log(f"  detail iter {it:2d}  nets routed {len(todo):5d}  shared nodes {shorts}  cut-spacing sites {vconf}")
+        if not shorts and not vconf:
             break
         hist[over] += 1.0
+        vhist[bad_v] += 1.0
         pres *= 1.5
-        todo = [n for n in nets if over[sol[n][0]].any()]
-    return {"sol": sol, "pins": pins, "grid": (L, R, C), "track_assignment": ta_stats,
-            "pin_access_moved": moved, "iterations": hist_log, **check(sol, pins, (L, R, C))}
+        todo = [n for n in nets if over[sol[n][0]].any() or (len(sol[n][2]) and bad_v[tuple(sol[n][2].T)].any())]
+    return {"sol": sol, "pins": pins, "pin_of": pin_of, "grid": (L, R, C), "track_assignment": ta_stats,
+            "pin_access_moved": moved, "pin_off_shape": off_shape, "iterations": hist_log, **check(sol, pins, (L, R, C))}
+
+
+def _via_sites(edges, R, C):
+    """(via layer, row, column) of every cut in a net's edges (via layer 0 = via2, metal2-metal3)."""
+    u, v = edges[:, 0], edges[:, 1]
+    lu, lv = u // (R * C), v // (R * C)
+    k = lu != lv
+    return np.stack([np.minimum(lu, lv)[k], (u // C % R)[k], (u % C)[k]], 1).astype(np.int64).reshape(-1, 3)
+
+
+def _via_conflicts(used):
+    """Sites whose cut has another cut one via site above or below (too close for that via layer)."""
+    bad = np.zeros_like(used)
+    for lv in range(used.shape[0]):
+        if VIA_ADJ[lv]:
+            sv = int(VSTRIDE[lv])
+            pair = used[lv, :-sv] & used[lv, sv:]
+            bad[lv, :-sv] |= pair
+            bad[lv, sv:] |= pair
+    return bad
 
 
 def check(sol, pins, grid) -> dict:
@@ -296,8 +369,13 @@ def check(sol, pins, grid) -> dict:
     opens = off = 0
     wl = np.zeros(L)
     vias = np.zeros(L - 1, np.int64)
-    for n, (nodes, edges) in sol.items():
+    cuts = np.zeros((L - 1, R, C), bool)
+    pin_cut = np.zeros((R, C), bool)
+    for n, (nodes, edges, *_) in sol.items():
         used[np.unique(nodes)] += 1
+        vs = _via_sites(edges, R, C)
+        cuts[tuple(vs.T)] = True
+        pin_cut[pins[n] // C % R, pins[n] % C] = True
         parent = {int(v): int(v) for v in nodes}
 
         def find(v):
@@ -319,7 +397,10 @@ def check(sol, pins, grid) -> dict:
             off += not ok
             parent[find(u)] = find(v)
         opens += len({find(int(p)) for p in pins[n]}) > 1
-    return {"shorts": int((used > 1).sum()), "opens": opens, "off_track": off, "nets": len(sol),
+    via_spacing = int(sum((cuts[lv, :-int(VSTRIDE[lv])] & cuts[lv, int(VSTRIDE[lv]):]).sum() for lv in range(L - 1) if VIA_ADJ[lv]))
+    via_spacing += int((pin_cut[:-1] & pin_cut[1:]).sum())          # via1 cuts at pins one row apart
+    return {"shorts": int((used > 1).sum()), "opens": opens, "off_track": off, "via_spacing": via_spacing,
+            "min_area": "no AREA rule in the Nangate45 LEF", "nets": len(sol),
             "wirelength_um": {LAYERS[l]: round(float(wl[l]), 1) for l in range(L)},
             "vias": {VIAS[l]: int(vias[l]) for l in range(L - 1)} | {PIN_VIA: int(sum(len(p) for p in pins.values()))}}
 
@@ -330,7 +411,7 @@ def def_wires(det) -> dict:
     d = lambda v: int(round(v * 2000))
     xy = lambda v: (d((v % C + 0.5) * DX), d((v // C % R + 0.5) * DY))
     out = {}
-    for n, (nodes, edges) in det["sol"].items():
+    for n, (nodes, edges, *_) in det["sol"].items():
         segs, pieces = {}, []
         for u, v in edges.tolist():
             lu, lv = u // (R * C), v // (R * C)
@@ -359,4 +440,65 @@ def def_wires(det) -> dict:
             x, y = xy(int(v))
             pieces.append(f"metal1 ( {x} {y} ) {PIN_VIA}")
         out[n] = pieces
+    return out
+
+
+def extract(det, net, lib, lef) -> dict:
+    """Parasitics of the detailed wires, for chipflow.sta (parasitics=...): per net its wire
+    capacitance and the Elmore delay from the driver pin to each sink pin over the routed tree.
+
+    Per layer: R = sheet resistance / width, C = area cap * width + 2 * edge cap (tech LEF); each
+    wire piece is a pi segment (half its C at each end); vias are their LEF cut resistance, and a
+    via1 joins each pin to its metal2 node. shortcut: the LEF has no coupling capacitance between
+    neighbouring wires, so C is a lower bound; a field solver or coupling tables would add it."""
+    rc = lef["rc"]
+    L, R, C = det["grid"]
+    r_um = [rc[x]["rpersq"] / rc[x]["width"] for x in LAYERS]                           # ohm / um
+    c_um = [(rc[x]["cpersq"] * rc[x]["width"] + 2 * rc[x]["edgecap"]) * 1000 for x in LAYERS]   # fF / um
+    r_via = [rc[f"via{l + 2}"]["resistance"] for l in range(L - 1)]
+    r_pin = rc["via1"]["resistance"]
+    io = net.io
+    drv, _ = net.drivers_sinks(lib)
+    out = {}
+    for n, (nodes, edges, *_) in det["sol"].items():
+        adj = {}
+        wire_c = 0.0
+        node_c = {}
+        for u, v in edges.tolist():
+            lu, lv = u // (R * C), v // (R * C)
+            if lu == lv:
+                ln = DY * int(STRIDE[lu]) if VERT[lu] else DX * int(STRIDE[lu])
+                res, cap = r_um[lu] * ln, c_um[lu] * ln
+            else:
+                res, cap = r_via[min(lu, lv)], 0.0
+            wire_c += cap
+            node_c[u] = node_c.get(u, 0.0) + cap / 2
+            node_c[v] = node_c.get(v, 0.0) + cap / 2
+            adj.setdefault(u, []).append((v, res))
+            adj.setdefault(v, []).append((u, res))
+        sinks = []
+        for p, v in det["pin_of"][n]:
+            if p == drv.get(n):
+                root = v
+                continue
+            cp = (io["output_load"].get(p[1], 0.0) if io else 2.0) if p[0] == "port" else lib[net.cells[p[0]][1]].pins[p[1]].cap
+            node_c[v] = node_c.get(v, 0.0) + cp      # the pin's load hangs on its node (via1 resistance added below)
+            sinks.append((p, v, cp))
+        order, parent, pres = [root], {root: (None, 0.0)}, 0
+        while pres < len(order):                     # breadth-first from the driver over the routed tree
+            u = order[pres]
+            pres += 1
+            for v, res in adj.get(u, ()):
+                if v not in parent:
+                    parent[v] = (u, res)
+                    order.append(v)
+        down = {v: node_c.get(v, 0.0) for v in order}
+        for v in reversed(order[1:]):
+            down[parent[v][0]] += down[v]
+        delay = {root: 0.0}
+        for v in order[1:]:
+            u, res = parent[v]
+            delay[v] = delay[u] + res * down[v] * 1e-6          # ohm * fF = 1e-6 ns
+        out[n] = {"cap_fF": wire_c,
+                  "delay": {p: delay[v] + r_pin * cp * 1e-6 for p, v, cp in sinks}}
     return out

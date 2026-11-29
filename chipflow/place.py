@@ -81,15 +81,20 @@ def _pin_arrays(net, lib, macros, io, max_degree):
 
 
 def global_place(net, lib, lef, util=0.6, iters=1500, seed=0, max_degree=64, log=None, lam_growth=1.02,
-                 init=None, inflate=None, net_weight=None):
+                 init=None, inflate=None, net_weight=None, device="cpu"):
     """lam_growth: density weight multiplier per iteration. On the 4x4 array, 1.02 gives 31% lower
     HPWL than 1.05 for +1.6 s; 1.01 gains only 3% more at twice the iterations.
     init: (m, 2) starting centers; inflate: per-cell area factor for the density term (routability);
-    net_weight: {net id: weight} on the wirelength term (timing-driven placement)."""
+    net_weight: {net id: weight} on the wirelength term (timing-driven placement).
+    device: torch device for the solve ("cuda" on a GPU machine); the random start comes from the CPU
+    generator so a seed gives the same start anywhere. shortcut: only CPU is tested here (no GPU in CI)."""
+    dev = torch.device(device)
+    if dev.type == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("placement device 'cuda' requested but torch sees no GPU")
     macros = lef["macros"]
     core, die, w, h, io, area = floorplan(net, lef, util)
     nid, cell, ox, oy, n_nets, kept = _pin_arrays(net, lib, macros, io, max_degree)
-    nw = torch.tensor([(net_weight or {}).get(n, 1.0) for n in kept], dtype=torch.float64)
+    nw = torch.tensor([(net_weight or {}).get(n, 1.0) for n in kept], dtype=torch.float64, device=dev)
     m = len(net.cells)
     x0, y0, x1, y1 = core
     nb = int(min(128, max(16, 2 ** round(math.log2(math.sqrt(m) / 1.5)))))
@@ -97,26 +102,26 @@ def global_place(net, lib, lef, util=0.6, iters=1500, seed=0, max_degree=64, log
     g = torch.Generator().manual_seed(seed)
     cx = (x0 + x1) / 2 + (torch.rand(m, generator=g, dtype=torch.float64) - 0.5) * (x1 - x0) * 0.1
     cy = (y0 + y1) / 2 + (torch.rand(m, generator=g, dtype=torch.float64) - 0.5) * (y1 - y0) * 0.1
-    pos = (torch.tensor(init, dtype=torch.float64) if init is not None else torch.stack([cx, cy], 1)).requires_grad_(True)
-    wt, ht = torch.tensor(w), torch.tensor(h)
-    nid_t, mov = torch.tensor(nid), torch.tensor(cell >= 0)
-    cidx = torch.tensor(np.where(cell >= 0, cell, 0))
-    offx = torch.tensor(np.where(cell >= 0, ox - w[np.maximum(cell, 0)] / 2, ox))  # offsets from cell center
-    offy = torch.tensor(np.where(cell >= 0, oy - h[np.maximum(cell, 0)] / 2, oy))
-    areas = wt * ht * (torch.tensor(inflate) if inflate is not None else 1.0)
+    pos = (torch.tensor(init, dtype=torch.float64) if init is not None else torch.stack([cx, cy], 1)).to(dev).requires_grad_(True)
+    wt, ht = torch.tensor(w, device=dev), torch.tensor(h, device=dev)
+    nid_t, mov = torch.tensor(nid, device=dev), torch.tensor(cell >= 0, device=dev)
+    cidx = torch.tensor(np.where(cell >= 0, cell, 0), device=dev)
+    offx = torch.tensor(np.where(cell >= 0, ox - w[np.maximum(cell, 0)] / 2, ox), device=dev)  # offsets from cell center
+    offy = torch.tensor(np.where(cell >= 0, oy - h[np.maximum(cell, 0)] / 2, oy), device=dev)
+    areas = wt * ht * (torch.tensor(inflate, device=dev) if inflate is not None else 1.0)
     area = float(areas.sum())
     target = min(0.95, util + 0.1)
-    ky = torch.fft.fftfreq(2 * nb, dtype=torch.float64)[:, None]
-    kx = torch.fft.fftfreq(2 * nb, dtype=torch.float64)[None, :]
+    ky = torch.fft.fftfreq(2 * nb, dtype=torch.float64, device=dev)[:, None]
+    kx = torch.fft.fftfreq(2 * nb, dtype=torch.float64, device=dev)[None, :]
     denom = (2 * math.pi) ** 2 * (kx ** 2 + ky ** 2)
     denom[0, 0] = 1.0
 
     def wa(coord, gamma):
         def lse_mean(s):
-            mx = torch.full((n_nets,), -1e30, dtype=coord.dtype).scatter_reduce(0, nid_t, s * coord, "amax")
+            mx = torch.full((n_nets,), -1e30, dtype=coord.dtype, device=dev).scatter_reduce(0, nid_t, s * coord, "amax")
             e = torch.exp((s * coord - mx[nid_t]) / gamma)
-            num = torch.zeros(n_nets, dtype=coord.dtype).index_add(0, nid_t, coord * e)
-            den = torch.zeros(n_nets, dtype=coord.dtype).index_add(0, nid_t, e)
+            num = torch.zeros(n_nets, dtype=coord.dtype, device=dev).index_add(0, nid_t, coord * e)
+            den = torch.zeros(n_nets, dtype=coord.dtype, device=dev).index_add(0, nid_t, e)
             return num / den
         return ((lse_mean(1.0) - lse_mean(-1.0)) * nw).sum()
 
@@ -125,7 +130,7 @@ def global_place(net, lib, lef, util=0.6, iters=1500, seed=0, max_degree=64, log
         fy = ((p[:, 1] - y0) / bh - 0.5).clamp(0, nb - 1 - 1e-9)
         ix, iy = fx.floor().long().clamp(max=nb - 2), fy.floor().long().clamp(max=nb - 2)
         tx, ty = fx - ix, fy - iy
-        rho = torch.zeros(nb * nb, dtype=p.dtype)
+        rho = torch.zeros(nb * nb, dtype=p.dtype, device=dev)
         for dx_, dy_, wgt in ((0, 0, (1 - tx) * (1 - ty)), (1, 0, tx * (1 - ty)), (0, 1, (1 - tx) * ty), (1, 1, tx * ty)):
             rho = rho.index_add(0, (iy + dy_) * nb + ix + dx_, areas * wgt)
         return rho.view(nb, nb) / (bw * bh)
@@ -158,8 +163,9 @@ def global_place(net, lib, lef, util=0.6, iters=1500, seed=0, max_degree=64, log
         loss.backward()
         opt.step()
         with torch.no_grad():
-            pos[:, 0].clamp_(min=torch.tensor(x0) + wt / 2, max=torch.tensor(x1) - wt / 2)
-            pos[:, 1].clamp_(min=torch.tensor(y0) + ht / 2, max=torch.tensor(y1) - ht / 2)
+            # the bounds are float32 scalars (torch's default dtype), as they always were: results stay identical
+            pos[:, 0].clamp_(min=torch.tensor(x0, device=dev) + wt / 2, max=torch.tensor(x1, device=dev) - wt / 2)
+            pos[:, 1].clamp_(min=torch.tensor(y0, device=dev) + ht / 2, max=torch.tensor(y1, device=dev) - ht / 2)
         over = float(((rho.detach() - target).clamp(min=0) * bw * bh).sum() / area)
         lam *= lam_growth
         if it % 50 == 0:
@@ -168,7 +174,7 @@ def global_place(net, lib, lef, util=0.6, iters=1500, seed=0, max_degree=64, log
                 log(f"  gp iter {it:4d}  WA-WL {wl.item():10.1f} um  overflow {over:.3f}")
         if over < 0.07 and it > 50:
             break
-    c = pos.detach().numpy()
+    c = pos.detach().cpu().numpy()
     return core, die, w, h, io, c, {"gp_iters": it + 1, "overflow": round(over, 4), "bins": nb, "gp_hist": hist}
 
 
@@ -255,9 +261,9 @@ def hpwl(net, lib, pl: Placement, macros, max_degree=None) -> float:
     return total
 
 
-def place(net, lib, lef, util=0.6, seed=0, log=None, init=None, inflate=None, net_weight=None) -> Placement:
+def place(net, lib, lef, util=0.6, seed=0, log=None, init=None, inflate=None, net_weight=None, device="cpu") -> Placement:
     core, die, w, h, io, centers, st = global_place(net, lib, lef, util, seed=seed, log=log, init=init,
-                                                    inflate=inflate, net_weight=net_weight)
+                                                    inflate=inflate, net_weight=net_weight, device=device)
     x, y, flip = legalize(core, lef, w, h, centers)
     pl = Placement(core, die, lef["site"][1], lef["site"][0], x, y, flip, w, h, io, st)
     gx, gy = centers[:, 0] - w / 2, centers[:, 1] - h / 2

@@ -209,13 +209,15 @@ def _context(net, lib, period_ns, drv):
     return types.SimpleNamespace(clk_cells=clk_cells, clk_nets=clk_nets, clk_roots=clk_roots, arc_of=arc_of, propagated=propagated, order=order, ffs=ffs, clocks=clocks, primary=primary, clock_of_port=clock_of_port, rel=rel, ff_clock=ff_clock, groups=groups, exs=exs, thr_of=thr_of, from_ex=from_ex, tags=tags, intern=intern, start_tag=start_tag, bump=bump, check=check)
 
 
-def analyze(net, lib, period_ns: float, pl=None, macros=None, net_len=None, hold=True, engine="auto") -> dict:
+def analyze(net, lib, period_ns: float, pl=None, macros=None, net_len=None, hold=True, engine="auto", parasitics=None) -> dict:
     """hold=False skips the earliest-arrival pass (inner loops that only need setup). engine: "auto"
     uses the vectorized engine (chipflow.sta_vec) unless -through exceptions need path tags created
-    on the way; "py" forces this one (the reference the vector engine is tested against)."""
+    on the way; "py" forces this one (the reference the vector engine is tested against).
+    parasitics: {net: {"cap_fF": wire capacitance, "delay": {sink pin: ns}}} from extracted wires
+    (chipflow.detail.extract) replace the wire model on those nets."""
     if engine == "vec" or (engine == "auto" and not any((ex.get("through") for ex in (net.io or {}).get("exceptions", [])))):
         from chipflow import sta_vec
-        return sta_vec.analyze(net, lib, period_ns, pl, macros, net_len, hold)
+        return sta_vec.analyze(net, lib, period_ns, pl, macros, net_len, hold, parasitics)
     drv, sinks = net.drivers_sinks(lib)
     r_um, c_um = pdk.WIRE_R_OHM_UM, pdk.WIRE_C_FF_UM
 
@@ -231,6 +233,11 @@ def analyze(net, lib, period_ns: float, pl=None, macros=None, net_len=None, hold
     for n in range(net.n_nets):
         pins = sinks[n]
         cpin = sum(out_load(p[1]) if p[0] == "port" else lib[net.cells[p[0]][1]].pins[p[1]].cap for p in pins)
+        if parasitics and n in parasitics:
+            load[n] = cpin + parasitics[n]["cap_fF"]
+            for p in pins:
+                wire[(n, p)] = parasitics[n]["delay"][p]
+            continue
         if pl is not None and n in drv and pins:
             pts = [xy(drv[n])] + [xy(p) for p in pins]
             length = net_len.get(n) if net_len and n in net_len else (

@@ -223,6 +223,7 @@ class Macro:
     width: float
     height: float
     pins: dict  # pin -> (dx, dy) center of its first port rectangle
+    rects: dict = dc.field(default_factory=dict)  # pin -> [(x0, y0, x1, y1)] metal1 shapes
 
 
 @lru_cache(maxsize=4)
@@ -238,11 +239,19 @@ def load_lef(tech: str | None = None, macros: str | None = None) -> dict:
             cur = layers.setdefault(w[1], {})
         elif cur is not None and w[0] in ("PITCH", "DIRECTION") and len(w) >= 2:
             cur[w[0].lower()] = float(w[1]) if w[0] == "PITCH" else w[1]
+        elif cur is not None and w[0] == "WIDTH" and len(w) == 3:          # not the SPACINGTABLE rows
+            cur["width"] = float(w[1])
+        elif cur is not None and w[0] == "RESISTANCE":                     # RPERSQ for metals, per cut for vias
+            cur["rpersq" if w[1] == "RPERSQ" else "resistance"] = float(w[-2] if w[-1] == ";" else w[-1])
+        elif cur is not None and w[0] == "CAPACITANCE" and w[1] == "CPERSQDIST":
+            cur["cpersq"] = float(w[2])                                    # pF / um^2
+        elif cur is not None and w[0] == "EDGECAPACITANCE":
+            cur["edgecap"] = float(w[1])                                   # pF / um
         elif w[0] == "SITE":
             cur = None
         elif w[0] == "SIZE" and site is None:
             site = (float(w[1]), float(w[3]))
-    out, m, pin, mpin = {}, None, None, False
+    out, m, pin, mpin, layer = {}, None, None, False, None
     for line in Path(macros or d / "NangateOpenCellLibrary.macro.mod.lef").read_text().splitlines():
         w = line.split()
         if not w:
@@ -254,9 +263,15 @@ def load_lef(tech: str | None = None, macros: str | None = None) -> dict:
             m.width, m.height = float(w[1]), float(w[3])
         elif m and w[0] == "PIN":
             pin, mpin = w[1], True
-        elif m and w[0] == "RECT" and mpin and pin not in m.pins:
+        elif m and mpin and w[0] == "LAYER":
+            layer = w[1]
+        elif m and w[0] == "RECT" and mpin:
             x0, y0, x1, y1 = map(float, w[1:5])
-            m.pins[pin] = ((x0 + x1) / 2, (y0 + y1) / 2)
+            if pin not in m.pins:
+                m.pins[pin] = ((x0 + x1) / 2, (y0 + y1) / 2)
+            if layer == "metal1":
+                m.rects.setdefault(pin, []).append((x0, y0, x1, y1))
         elif w[0] == "END" and len(w) > 1 and w[1] == pin:
             mpin = False
-    return {"layers": {k: v for k, v in layers.items() if "pitch" in v}, "site": site, "macros": out}
+    return {"layers": {k: v for k, v in layers.items() if "pitch" in v}, "site": site, "macros": out,
+            "rc": {k: v for k, v in layers.items() if "rpersq" in v or "resistance" in v}}

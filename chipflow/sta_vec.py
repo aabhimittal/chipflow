@@ -48,7 +48,7 @@ def _interp(X, Y, V, tid, a, b):
     return v0 + tx * (r1j + ty * (r1j1 - r1j) - v0)
 
 
-def analyze(net, lib, period_ns: float, pl=None, macros=None, net_len=None, hold=True) -> dict:
+def analyze(net, lib, period_ns: float, pl=None, macros=None, net_len=None, hold=True, parasitics=None) -> dict:
     tab_id, X, Y, V = _pack(lib)
     drv, sinks = net.drivers_sinks(lib)
     cx = _context(net, lib, period_ns, drv)
@@ -127,8 +127,13 @@ def analyze(net, lib, period_ns: float, pl=None, macros=None, net_len=None, hold
                 if has_drv[n] and has_pins[n]:
                     length[n] = v
     load = cpin + c_um * length
+    for n, par in (parasitics or {}).items():           # extracted wires replace the model on these nets
+        load[n] = cpin[n] + par["cap_fF"]
     d = np.abs(sx - dx0[rn]) + np.abs(sy - dy0[rn])
     wire = np.where(timed, r_um * d * (c_um * d / 2 + rcap) * 1e-6, 0.0)
+    for n, par in (parasitics or {}).items():
+        for p in sinks[n]:
+            wire[rec_of[(n, p)]] = par["delay"][p]
     wget = lambda n, p: float(wire[rec_of[(n, p)]]) if (n, p) in rec_of else 0.0
 
     def sink_wire(cs, typ, pin, nets):
@@ -193,6 +198,9 @@ def analyze(net, lib, period_ns: float, pl=None, macros=None, net_len=None, hold
                 cols[key].append(np.full(k, v))
             cols["w"].append(sink_wire(cs[ok], typ, related, ni[ok]))
     cat = {k: (np.concatenate(v) if v else np.zeros(0)) for k, v in cols.items()}
+    if parasitics:
+        for i in np.flatnonzero(np.isin(cat["nin"], list(parasitics))):
+            cat["w"][i] = wire[rec_of[(int(cat["nin"][i]), (int(cat["cell"][i]), rel_names[int(cat["rel"][i])]))]]
     # clock cells first, then by level, output net, output edge and the Python iteration rank
     o = np.lexsort((cat["rank"], cat["tout"], cat["nout"], cat["lev"], ~cat["clk"]))
     ccell, lev, isclk = cat["cell"][o].astype(int), cat["lev"][o].astype(int), cat["clk"][o].astype(bool)

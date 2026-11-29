@@ -21,7 +21,7 @@ Verilog ─► lint + synthesis ─► gate-level simulation ─► floorplan �
 | Constraints (SDC) | back | Reads the everyday SDC subset: `create_clock` (several, with `-waveform`), per-port `set_input_delay` / `set_output_delay` (`-clock`, `-max` / `-min`), `set_driving_cell`, `set_load`, `set_false_path` and `set_multicycle_path` with any of `-from` / `-through` / `-to` (multicycle with SDC's hold-edge rule), `set_clock_groups`, `set_clock_uncertainty`, `set` / `expr`, and `get_ports` / `get_cells` / `get_nets` / `get_clocks` / `all_*` queries. `get_cells` matches flip-flops by their RTL register name (`row[0].col[1].pe.acc[3]`). Unsupported commands are errors, not silently dropped. Without a file, the default is a budget: inputs arrive at `io-budget` × period through a `BUF_X4`, outputs must be ready as early into 4 fF. Port paths are timed for setup and hold and port nets are buffered like internal ones | `sdc.py`, `sta.py` |
 | Clock tree + buffers | back | Clock-tree synthesis: each clock's flip-flops are split by recursive median bisection into groups of ≤ 16 under a `CLKBUF_X3`, level by level up to the clock pin. Design-rule repair: nets driving > 16 pins get a `BUF_X4` tree, then drivers still over the slew or capacitance limit are upsized. Hold fixing: `BUF_X1` delay cells in front of flip-flops whose data arrives too early, where setup slack allows. **Useful skew** (when setup fails, before sizing): `CLKBUF_X1` chains on the clock pins of flip-flops capturing near-critical paths, worth half the gap between their capture and launch slack; a round is kept only if WNS improves with no new hold failures, and it stops once setup is met. **Setup repair picks its strategy by outcome**: gate sizing alone and useful skew + sizing both run from the same snapshot; each candidate runs the whole rest of the back end (hold repair, routing with congestion re-placement, post-route repair, power) and the better final WNS wins, then the lower power, then area; the winner's finished state is kept, not recomputed | `buffer.py`, `size.py` |
 | Timing repair | back | Gate sizing: worst-slack cells move up the library's drive strengths (X1 → X2 → X4…) in batches kept only if WNS improves; runs after buffering and again on routed lengths | `size.py` |
-| Detailed routing | back | `--detail`: **track assignment** puts each straight run of 2+ gcells of a global route on a layer and track of its panel (left-edge packing, long runs on metal5/6); a compiled maze router then grows each net's tree on the metal2–6 track grid inside its global route, preferring its assigned tracks, and negotiates shared nodes away (PathFinder) until there are no shorts. Checked for shorts, opens and off-track wires; wires and vias are written to the DEF | `detail.py`, `layout.py` |
+| Detailed routing | back | `--detail`: **track assignment** puts each straight run of 2+ gcells of a global route on a layer and track of its panel (left-edge packing, long runs on metal5/6); a compiled maze router then grows each net's tree on the metal2–6 track grid inside its global route, preferring its assigned tracks, and negotiates shared nodes away (PathFinder) until there are no shorts. Cut spacing is negotiated too (cuts one site apart on via1/2/4/5), and pins are reached inside their metal1 shapes. Checked for shorts, opens, off-track wires, cut spacing and off-shape pin access; wires and vias are written to the DEF. **Extraction**: per-layer R and C from the tech LEF give each routed net its capacitance and the Elmore delay to every sink, and timing reruns on them | `detail.py`, `layout.py`, `sta.py` |
 | Global routing | back | Gcell grid with track capacities from metal2–6 pitches; MST net decomposition; L-shape initial routes; negotiated rip-up and reroute (PathFinder) with A*. Pattern routing and A* run as numba kernels (routes identical to the earlier Python router) | `route.py` |
 | Power | back | Switching power from simulated toggle rates on routed net capacitance, clock-tree power (every clock net switches twice a cycle), Liberty leakage | `power.py` |
 | Outputs | back | DEF (opens in KLayout or OpenROAD), layout and congestion SVGs, JSON report | `layout.py` |
@@ -81,7 +81,8 @@ times at 625 MHz instead of 645: the uncertainty alone, as 1.549 + 0.050 ns = 1.
 | Critical path | 29 stages, register → signed multiplier → adder → accumulator | 33 stages, issue register → buffer trees → decode → register-file read → ALU |
 | Power at the target clock | 4.18 mW | 5.00 mW |
 | Runtime, whole flow | 11 s | 29 s |
-| Detailed routing (`--detail`) | 13,078 nets on metal2–6: **0 shorts, 0 opens**, 139.7 mm, 112k vias; flow 49 s | 12,038 nets: **0 shorts, 0 opens**, 201.5 mm, 128k vias; flow 131 s |
+| Detailed routing (`--detail`) | 13,078 nets on metal2–6: **0 shorts, 0 opens, 0 cut-spacing**, all pins inside their shapes; 140.0 mm, 110k vias; flow 54 s | 12,038 nets: **0 shorts, 0 opens, 0 cut-spacing**, 29 pins off-shape; 201.5 mm, 126k vias; flow 145 s |
+| Timing on extracted wires (no coupling C) | 666.3 MHz (global wire model 645.4) | 544.9 MHz (503.4) |
 
 Before I/O constraints the ports were ideal (arrival 0, infinite drive), which reported 651 / 587 MHz.
 The systolic array loses only 1% once its inputs are registered. SIMT's 587 MHz relied on
@@ -160,6 +161,14 @@ Red is the post-route critical path.
 - **An area that was read after the undo.** The lookahead's judge reported each candidate's area
   after putting the netlist back, so post-route sizing was missing from it; an assertion that the
   adopted state's area equals the judged one failed on SIMT 1.8 ns and pointed straight at it.
+- **A float32 that was part of the result.** Moving placement's tensors to a configurable device
+  changed SIMT from 503.4 to 500.1 MHz. The core-bound clamps had always wrapped Python floats in
+  `torch.tensor(x)`, which is float32 by default; writing the bounds as float64 moved cells at the
+  core edge by a hair. The float32 scalars are kept, with a comment, so results stay identical.
+- **A cut-spacing rule a path broke with itself.** After the router learned to keep other nets'
+  cuts apart, a few violations remained, all within one net: a horizontal metal3 wire cannot change
+  rows, so a one-row shift went down to metal2, one row along, and back up, leaving two via2 cuts
+  0.14 µm apart. The search now refuses that one-site jog; a two-row jog is fine.
 - **A benchmark that compared a branch with itself.** That import mistake was caught when the
   compiled router's paths differed from "main" in an impossible way (vertical edges side by side
   in one row): both runs had loaded the new router. With `PYTHONPATH` set, every path matched.
@@ -176,12 +185,18 @@ Red is the post-route critical path.
   parasitic extraction, and timing uses one typical corner.
 - **Detailed routing is an on-grid model, and opt-in.** Wires sit on a 0.19 × 0.14 µm grid in each
   layer's preferred direction (metal4–6 on every second line, so their 0.14 µm spacing holds;
-  that leaves about a quarter of metal4/6 tracks unused). Checked: shorts, opens, wires off
-  their tracks. Not checked: via-to-via cut spacing (neighbouring grid points can put two cuts
-  0.07 µm apart against a 0.08 µm rule), minimum area, end-of-line rules. Pins are their center
-  point, reached by a via1 to the nearest free metal2 node; tie-cell nets (one `LOGIC0/1` per
-  design) are not routed. Timing still uses global-route lengths, not extracted detailed wires.
-  It takes about 4× the rest of the flow, so it is off unless `--detail` is given.
+  that leaves about a quarter of metal4/6 tracks unused). Checked: shorts, opens, wires off their
+  tracks, cut spacing (all clean on both designs), and pin access inside the metal1 pin shape (all
+  on 4×4; 29 of ~40k pins on SIMT fall back to the nearest free node because every grid point in
+  their shape is taken or too close to a neighbour's via1). The Nangate45 LEF has no minimum-area
+  rule; end-of-line rules are not modeled. Tie-cell nets (one `LOGIC0/1` per design) are not
+  routed. It takes about 4× the rest of the flow, so it is off unless `--detail` is given.
+- **Extracted capacitance has no coupling.** The LEF gives area and fringe capacitance to the
+  substrate only, so wires extract at about half the global model's capacitance and timing on
+  extracted wires reads 3–8% faster than on the model. A coupling model (neighbour spacing on the
+  track grid) would close most of that gap.
+- **GPU placement is untested.** `--device cuda` moves global placement's tensors to the GPU, but
+  this repository has only been run on CPU; timing and routing have no GPU path.
 - **Clock tree is geometric, not skew-balanced, on purpose.** Median bisection leaves
   19 / 27 ps of skew. Measured on the routed critical paths, the capturing flip-flop's clock arrives
   6.7 / 10.3 ps *after* the launching one's: skew is lending the slowest path time. A zero-skew tree
@@ -215,10 +230,10 @@ Red is the post-route critical path.
 
 ## Roadmap
 
-1. Detailed-routing checks beyond shorts and opens: via cut spacing, minimum area, pin shapes.
-2. Timing from the detailed wires (per-layer RC instead of one wire model on global lengths).
-3. GPU kernels for placement density, STA propagation and routing cost updates, for designs
-   above 100k cells.
+1. Coupling capacitance from neighbouring tracks in extraction, then timing repair on extracted wires.
+2. Pin access that reassigns crowded pins (SIMT's 29 off-shape pins) instead of first-come order.
+3. Validate `--device cuda` on a GPU, then GPU kernels for timing and routing if placement alone
+   does not carry designs above 100k cells.
 
 ## License
 

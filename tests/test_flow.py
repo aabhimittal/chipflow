@@ -343,7 +343,7 @@ def test_detailed_routing_is_short_free_connected_and_on_track(lib, tmp_path):
     pl = place.place(net, lib, lef)
     rt = route.route(net, lib, pl, lef)
     det = detail.route(net, lib, pl, lef, rt)
-    assert det["shorts"] == det["opens"] == det["off_track"] == 0 and det["nets"] > 3000
+    assert det["shorts"] == det["opens"] == det["off_track"] == det["via_spacing"] == det["pin_off_shape"] == 0 and det["nets"] > 3000
     assert det["track_assignment"]["assigned"] > 0.9 * det["track_assignment"]["runs"]
     assert sum(det["wirelength_um"].values()) > rt["wirelength_um"] * 0.8     # comparable to the global routing
     sol, pins = det["sol"], det["pins"]
@@ -353,6 +353,20 @@ def test_detailed_routing_is_short_free_connected_and_on_track(lib, tmp_path):
     n = next(k for k in sorted(sol) if len(sol[k][1]) > 2)
     cut = dict(sol) | {n: (sol[n][0], sol[n][1][1:])}
     assert detail.check(cut, pins, det["grid"])["opens"] == 1
+    L, R, C = det["grid"]                                     # ... and a cut one row from another net's cut
+    k = next(k for k in sorted(sol) if len(sol[k][2]) and sol[k][2][0][0] == 0)
+    lv, r, c = sol[k][2][0]
+    extra = np.array([[detail._node(0, r + 1, c, R, C), detail._node(1, r + 1, c, R, C)]])
+    other = next(m for m in sorted(sol) if m != k)
+    near = dict(sol) | {other: (np.r_[sol[other][0], extra[0]], np.r_[sol[other][1], extra], sol[other][2])}
+    assert detail.check(near, pins, det["grid"])["via_spacing"] >= 1
+    par = detail.extract(det, net, lib, lef)                 # parasitics from the wires: both engines agree
+    assert set(par) == set(sol) and all(v["cap_fF"] > 0 and min(v["delay"].values(), default=0) >= 0 for v in par.values())
+    keys = ("wns_ns", "tns_ns", "whs_ns", "slack_by_endpoint", "net_slack", "critical_path")
+    a_, b_ = (sta.analyze(net, lib, 2.0, pl, lef["macros"], rt["net_len"], engine=e, parasitics=par) for e in ("py", "vec"))
+    assert all(a_[k] == b_[k] for k in keys)
+    model_c = sum(pdk.WIRE_C_FF_UM * rt["net_len"].get(n, 0.0) for n in par)
+    assert 0.2 * model_c < sum(v["cap_fF"] for v in par.values()) < model_c   # no coupling C in the LEF: below the model
     out = tmp_path / "routed.def"
     layout.write_def(out, net, pl, lef, detail.def_wires(det), lib)
     text = out.read_text()
