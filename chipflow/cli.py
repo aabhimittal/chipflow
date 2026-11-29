@@ -203,7 +203,7 @@ def flow(a):
         t_det = sta.analyze(net, lib, a.clock_ns, pl, lef["macros"], rt["net_len"], parasitics=detail.extract(det, net, lib, lef))
         rep["sta_detailed"] = _summary(t_det)
         log(f"      timing on extracted wires: WNS {t_det['wns_ns']:+.3f} ns, fmax {t_det['fmax_mhz']} MHz, WHS {t_det['whs_ns']:+.3f} ns "
-            f"(global wire model: fmax {t_rt['fmax_mhz']} MHz; LEF caps have no coupling, so this is optimistic)")
+            f"(global wire model: fmax {t_rt['fmax_mhz']} MHz; coupling {detail.extract.coupling_fF:.0f} fF of the extracted C)")
 
     log("[8/8] outputs")
     layout.write_def(out / "placed.def", net, pl, lef, wires, lib)

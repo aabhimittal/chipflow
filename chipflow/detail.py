@@ -225,23 +225,27 @@ def route(net, lib, pl, lef, rt, iters=40, log=None, track_assign=True) -> dict:
     rowg = np.minimum(((np.arange(R) + 0.5) * DY / g).astype(np.int64), gy_n - 1)
     drv, sinks = net.drivers_sinks(lib)
     # pin access: a free metal2 node inside the pin's metal1 shape, closest to its center, whose via1
-    # is not one row from another net's via1 (cut spacing); else the nearest free node (off shape)
+    # is not one row from another net's via1 (cut spacing). Most constrained pins choose first; a pin
+    # left with nothing may move a blocking pin to one of that pin's other nodes; else (or for ports,
+    # which have no shape) the nearest free node, counted as off-shape for cell pins.
     owner = np.full(N, -1, np.int64)
-    pins, pin_of = {}, {}
+    at_node = {}                                    # node -> [request index] (several pins of one net may share)
     moved = off_shape = 0
 
     def clash(r, c, n):
         return any(0 <= rr < R and owner[_node(0, rr, c, R, C)] not in (-1, n) for rr in (r - 1, r + 1))
 
+    def ok(v, n):
+        return owner[v] in (-1, n) and not clash(v // C % R, v % C, n)
+
+    reqs = []                                       # (net, pin, x, y, [(dist2, node)] inside the shape)
     for n in range(net.n_nets):
         ps = ([drv[n]] if n in drv else []) + sinks[n]
         if len(ps) < 2 or n in net.const:
             continue
-        nodes = []
         for p in ps:
             x, y = pl.io[(p[1], p[2])] if p[0] == "port" else pl.pin_xy(p[0], p[1], macros, net.cells[p[0]][1])
-            c0, r0 = min(C - 1, max(0, int(round(x / DX - 0.5)))), min(R - 1, max(0, int(round(y / DY - 0.5))))
-            best = None
+            cands = set()
             if p[0] != "port":
                 cell, typ = p[0], net.cells[p[0]][1]
                 for rx0, ry0, rx1, ry1 in macros[typ].rects.get(p[1], []):
@@ -250,29 +254,80 @@ def route(net, lib, pl, lef, rt, iters=40, log=None, track_assign=True) -> dict:
                     X0, X1, Y0, Y1 = pl.x[cell] + rx0, pl.x[cell] + rx1, pl.y[cell] + ry0, pl.y[cell] + ry1
                     for c in range(max(0, int(np.ceil(X0 / DX - 0.5))), min(C - 1, int(np.floor(X1 / DX - 0.5))) + 1):
                         for r in range(max(0, int(np.ceil(Y0 / DY - 0.5))), min(R - 1, int(np.floor(Y1 / DY - 0.5))) + 1):
-                            v = _node(0, r, c, R, C)
-                            dd = ((c + 0.5) * DX - x) ** 2 + ((r + 0.5) * DY - y) ** 2
-                            if owner[v] in (-1, n) and not clash(r, c, n) and (best is None or dd < best[0]):
-                                best = (dd, v)
-                off_shape += best is None
-            if best is None:
-                for rad in range(0, 8):
-                    for dr in range(-rad, rad + 1):
-                        for dc in range(-rad, rad + 1):
-                            if max(abs(dr), abs(dc)) != rad:
-                                continue
-                            r, c = r0 + dr, c0 + dc
-                            if 0 <= r < R and 0 <= c < C:
-                                v = _node(0, r, c, R, C)
-                                if owner[v] in (-1, n) and not clash(r, c, n) and (best is None or (dc * dc + dr * dr) < best[0]):
-                                    best = (dc * dc + dr * dr, v)
-                    if best:
-                        break
-                moved += best[0] > 0
-            owner[best[1]] = n
-            nodes.append(best[1])
-            pin_of.setdefault(n, []).append((p, int(best[1])))
-        pins[n] = np.array(list(dict.fromkeys(nodes)), np.int64)
+                            cands.add((((c + 0.5) * DX - x) ** 2 + ((r + 0.5) * DY - y) ** 2, _node(0, r, c, R, C)))
+            reqs.append((n, p, x, y, sorted(cands)))
+    node_of = [None] * len(reqs)
+
+    def put(i, v):
+        node_of[i] = v
+        owner[v] = reqs[i][0]
+        at_node.setdefault(v, []).append(i)
+
+    def take(i):
+        v = node_of[i]
+        at_node[v].remove(i)
+        if not at_node[v]:
+            owner[v] = -1
+        node_of[i] = None
+
+    order = sorted(range(len(reqs)), key=lambda i: (not reqs[i][4], len(reqs[i][4]), i))
+    failed = []
+    for i in order:
+        n, _, _, _, cands = reqs[i]
+        v = next((v for _, v in cands if ok(v, n)), None)
+        if v is not None:
+            put(i, v)
+        elif cands:
+            failed.append(i)
+    for i in failed:                                # repair: move one blocking pin to another of its nodes
+        n, _, _, _, cands = reqs[i]
+        for _, v in cands:
+            r, c = v // C % R, v % C
+            sites = [v] + [_node(0, rr, c, R, C) for rr in (r - 1, r + 1) if 0 <= rr < R]
+            blockers = {j for w in sites for j in at_node.get(w, []) if reqs[j][0] != n}
+            if len(blockers) != 1:
+                continue
+            j = blockers.pop()
+            old = node_of[j]
+            take(j)
+            if not ok(v, n):                        # something else blocks v too
+                put(j, old)
+                continue
+            before, owner[v] = owner[v], n          # reserve v while j looks for another node
+            alt = next((w for _, w in reqs[j][4] if w != old and ok(w, reqs[j][0])), None)
+            owner[v] = before
+            if alt is None:
+                put(j, old)
+                continue
+            put(j, alt)
+            put(i, v)
+            break
+    for i in range(len(reqs)):                      # what is left: the nearest free node
+        if node_of[i] is not None:
+            continue
+        n, p, x, y, cands = reqs[i]
+        off_shape += bool(cands)
+        c0, r0 = min(C - 1, max(0, int(round(x / DX - 0.5)))), min(R - 1, max(0, int(round(y / DY - 0.5))))
+        best = None
+        for rad in range(0, 8):
+            for dr in range(-rad, rad + 1):
+                for dc in range(-rad, rad + 1):
+                    if max(abs(dr), abs(dc)) != rad:
+                        continue
+                    r, c = r0 + dr, c0 + dc
+                    if 0 <= r < R and 0 <= c < C:
+                        v = _node(0, r, c, R, C)
+                        if ok(v, n) and (best is None or (dc * dc + dr * dr) < best[0]):
+                            best = (dc * dc + dr * dr, v)
+            if best:
+                break
+        moved += best[0] > 0
+        put(i, best[1])
+    pins, pin_of = {}, {}
+    for i, (n, p, *_) in enumerate(reqs):
+        pin_of.setdefault(n, []).append((p, int(node_of[i])))
+    for n, lst in pin_of.items():
+        pins[n] = np.array(list(dict.fromkeys(v for _, v in lst)), np.int64)
     # guides: the global route's gcells per net, dilated by one
     guide = {}
     for n, a, b, path in rt["conns"]:
@@ -443,20 +498,35 @@ def def_wires(det) -> dict:
     return out
 
 
-def extract(det, net, lib, lef) -> dict:
+EPS_R = 3.9          # inter-layer dielectric: SiO2 (shortcut: low-k stacks are ~2.5-3; set per process when known)
+EPS0 = 8.854e-3      # fF / um
+
+
+def extract(det, net, lib, lef, coupling=True) -> dict:
     """Parasitics of the detailed wires, for chipflow.sta (parasitics=...): per net its wire
     capacitance and the Elmore delay from the driver pin to each sink pin over the routed tree.
 
     Per layer: R = sheet resistance / width, C = area cap * width + 2 * edge cap (tech LEF); each
     wire piece is a pi segment (half its C at each end); vias are their LEF cut resistance, and a
-    via1 joins each pin to its metal2 node. shortcut: the LEF has no coupling capacitance between
-    neighbouring wires, so C is a lower bound; a field solver or coupling tables would add it."""
+    via1 joins each pin to its metal2 node. Coupling: the LEF has none, so each wire piece adds
+    EPS0 * EPS_R * thickness / spacing per um for every neighbouring track segment (same layer,
+    one track over on this grid) that belongs to another net, neighbours taken as quiet (Miller
+    factor 1, nominal timing). shortcut: sidewall parallel plates only, no fringe to neighbours or
+    to the layers above and below; a field solver or foundry coupling tables would refine it."""
     rc = lef["rc"]
     L, R, C = det["grid"]
     r_um = [rc[x]["rpersq"] / rc[x]["width"] for x in LAYERS]                           # ohm / um
     c_um = [(rc[x]["cpersq"] * rc[x]["width"] + 2 * rc[x]["edgecap"]) * 1000 for x in LAYERS]   # fF / um
     r_via = [rc[f"via{l + 2}"]["resistance"] for l in range(L - 1)]
     r_pin = rc["via1"]["resistance"]
+    k_um = [EPS0 * EPS_R * rc[x]["thickness"] / ((DX if VERT[l] else DY) * int(STRIDE[l]) - rc[x]["width"])
+            for l, x in enumerate(LAYERS)]                                             # fF / um per neighbour
+    own = np.full(L * R * C, -1, np.int64)      # along-track edge -> net, keyed by its lower node
+    for n, (nodes, edges, *_) in det["sol"].items():
+        if len(edges):
+            same = edges[:, 0] // (R * C) == edges[:, 1] // (R * C)
+            own[edges[same].min(1)] = n
+    coup_total = 0.0
     io = net.io
     drv, _ = net.drivers_sinks(lib)
     out = {}
@@ -467,8 +537,19 @@ def extract(det, net, lib, lef) -> dict:
         for u, v in edges.tolist():
             lu, lv = u // (R * C), v // (R * C)
             if lu == lv:
-                ln = DY * int(STRIDE[lu]) if VERT[lu] else DX * int(STRIDE[lu])
+                st = int(STRIDE[lu])
+                ln = DY * st if VERT[lu] else DX * st
                 res, cap = r_um[lu] * ln, c_um[lu] * ln
+                if coupling:                         # neighbouring tracks: columns for vertical layers, rows otherwise
+                    a = min(u, v)
+                    ra, ca = a // C % R, a % C
+                    for d in (-st, st):
+                        if VERT[lu] and 0 <= ca + d < C and own[a + d] not in (-1, n):
+                            cap += k_um[lu] * ln
+                            coup_total += k_um[lu] * ln
+                        if not VERT[lu] and 0 <= ra + d < R and own[a + d * C] not in (-1, n):
+                            cap += k_um[lu] * ln
+                            coup_total += k_um[lu] * ln
             else:
                 res, cap = r_via[min(lu, lv)], 0.0
             wire_c += cap
@@ -501,4 +582,5 @@ def extract(det, net, lib, lef) -> dict:
             delay[v] = delay[u] + res * down[v] * 1e-6          # ohm * fF = 1e-6 ns
         out[n] = {"cap_fF": wire_c,
                   "delay": {p: delay[v] + r_pin * cp * 1e-6 for p, v, cp in sinks}}
+    extract.coupling_fF = coup_total                 # for reports: how much of the C is coupling
     return out
