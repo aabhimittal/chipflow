@@ -200,3 +200,90 @@ def useful_skew(net, lib, lef, pl, period_ns, rounds=8, window=0.03, max_chain=6
         t, added, kept = t2, added + sum(plan.values()), kept + 1
     return {"buffers": added, "rounds_kept": kept, "wns_before_ns": wns0, "wns_after_ns": t["wns_ns"],
             "skew_ns": t["clock"]["skew_ns"], "cell": buf, "sta": t}
+
+
+def _free_spot(pl, lef, w, x, y):
+    """(x, y, flip) of the free row sites nearest (x, y) that fit width w, or None."""
+    sw, rh = lef["site"]
+    x0, y0, x1, y1 = pl.core
+    ws, row_of = int(round(w / sw)), np.round((pl.y - y0) / rh).astype(int)
+    best = None
+    for r in range(int(round((y1 - y0) / rh))):
+        dy = abs(y0 + (r + 0.5) * rh - y)
+        if best and dy >= best[0]:
+            continue
+        idx = np.flatnonzero(row_of == r)
+        s = np.round((pl.x[idx] - x0) / sw).astype(int)
+        o = np.argsort(s)
+        lo = np.concatenate([[0], (s + np.round(pl.w[idx] / sw).astype(int))[o]])
+        hi = np.concatenate([s[o], [int(round((x1 - x0) / sw))]])
+        for a, b in zip(lo, hi):
+            if b - a >= ws:
+                pos = min(max(int(round((x - x0) / sw - ws / 2)), a), b - ws)
+                d = abs(x0 + (pos + ws / 2) * sw - x) + dy
+                if best is None or d < best[0]:
+                    best = (d, x0 + pos * sw, y0 + r * rh, r % 2 == 1)
+    return best[1:] if best else None
+
+
+def eco_isolate(net, lib, lef, pl, period_ns, parasitics, net_len=None, margin=0.05, tries=30, buf="BUF_X1", log=None):
+    """Post-route ECO, load isolation: on the worst failing nets, sinks whose own paths keep `margin`
+    ns of slack move behind a new buffer in the free sites nearest the driver, so the driver sees one
+    buffer pin instead of their pins and wire. Each buffer is kept only if WNS improves without hold
+    getting worse below zero. Returns (report, new buffer cells); the caller reroutes and re-extracts.
+    A split net loses its entry in `parasitics` and gets an estimated length in `net_len` (both
+    edited in place): its bounding box times the original net's routed-length ratio."""
+    macros = lef["macros"]
+    par, nl = parasitics, ({} if net_len is None else net_len)   # updated in place for split nets
+    run = lambda: sta.analyze(net, lib, period_ns, pl, macros, nl, parasitics=par)
+    t = run()
+    start, added, tried = t["wns_ns"], [], set()
+    drv, _ = net.drivers_sinks(lib)
+    _, clk_nets, _ = sta.clock_network(net, lib, drv)
+    while len(tried) < tries and t["wns_ns"] < 0:
+        ns, sbe = t["net_slack"], t["slack_by_endpoint"]
+        cand = sorted((s, n) for n, s in ns.items() if s < 0 and n not in tried and n not in clk_nets and n not in net.const)
+        if not cand:
+            break
+        n = cand[0][1]
+        tried.add(n)
+        drv, sinks = net.drivers_sinks(lib)
+
+        def spare(c, p):   # slack of the paths through sink pin p of cell c (a lower bound for gates)
+            inst, typ = net.cells[c]
+            if lib[typ].ff:
+                return sbe.get(f"{inst}/{p}", -math.inf)
+            return min((ns.get(net.pins[c][o.name], math.inf) for o in lib[typ].outputs() if o.name in net.pins[c]), default=math.inf)
+
+        movers = [(c, p) for c, p in sinks[n] if c != "port" and spare(c, p) >= margin]
+        if not movers or len(movers) == len(sinks[n]) or n not in drv:
+            continue
+        d = drv[n]
+        x, y = pl.io[(d[1], d[2])] if d[0] == "port" else pl.pin_xy(d[0], d[1], macros, net.cells[d[0]][1])
+        spot = _free_spot(pl, lef, macros[buf].width, x, y)
+        if spot is None:
+            break
+        xy = lambda c, p: pl.pin_xy(c, p, macros, net.cells[c][1])
+        hp = lambda pts: np.ptp([q[0] for q in pts]) + np.ptp([q[1] for q in pts])
+        ratio = nl.get(n, 0.0) / max(hp([(x, y)] + [xy(c, p) for c, p in sinks[n] if c != "port"]), 1e-9)
+        saved, saved_par = snapshot(net, pl), (par.pop(n, None), nl.pop(n, None))
+        out = _new_net(net)
+        for c, p in movers:
+            net.pins[c][p] = out
+        b = _add_cell(net, pl, lef, f"eco_{len(net.cells)}", buf, {"A": n, "Z": out}, 0, 0)
+        pl.x[b], pl.y[b], pl.flip[b] = spot
+        if ratio:   # split nets keep the original net's routed length per bounding-box length
+            stay = [(x, y), xy(b, "A")] + [xy(c, p) for c, p in sinks[n] if c != "port" and (c, p) not in movers]
+            nl[n], nl[out] = ratio * hp(stay), ratio * hp([xy(b, "Z")] + [xy(c, p) for c, p in movers])
+        t2 = run()
+        if t2["wns_ns"] > t["wns_ns"] + 1e-4 and (t2["whs_ns"] or 0.0) >= min(0.0, t["whs_ns"] or 0.0):
+            t = t2
+            added.append(b)
+            if log:
+                log(f"  eco: buffered {len(movers)} of {len(sinks[n])} sinks off net {n}, extracted WNS {t['wns_ns']:+.4f} ns")
+        else:
+            restore(net, pl, saved)
+            for k, v in zip((par, nl), saved_par):
+                if v is not None:
+                    k[n] = v
+    return {"buffers_added": len(added), "nets_tried": len(tried), "wns_before_ns": start, "wns_after_ns": t["wns_ns"]}, set(added)

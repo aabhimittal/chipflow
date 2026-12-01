@@ -202,9 +202,12 @@ def flow(a):
             f"{sum(det['wirelength_um'].values()):.0f} um, {sum(det['vias'].values())} vias")
         par = detail.extract(det, net, lib, lef)
         t_det = sta.analyze(net, lib, a.clock_ns, pl, lef["macros"], rt["net_len"], parasitics=par)
-        if a.size and t_det["wns_ns"] < 0:   # ECO: resize in place on extracted timing, reroute only the touched nets
+        if a.size and t_det["wns_ns"] < 0:   # ECO on extracted timing: resize, then isolate loads; reroute only the touched nets
             eco, cells = size.eco_resize(net, lib, lef, pl, a.clock_ns, par, rt["net_len"], log=log)
-            touched = {n for c in cells for n in net.pins[c].values() if n in det["sol"]}
+            if eco["wns_after_ns"] < 0:
+                iso, bufs = buffer.eco_isolate(net, lib, lef, pl, a.clock_ns, par, rt["net_len"], log=log)
+                eco, cells = eco | iso | {"wns_after_ns": iso["wns_after_ns"]}, cells | bufs
+            touched = {n for c in cells for n in net.pins[c].values() if n not in net.const}
             if cells:
                 det = detail.route(net, lib, pl, lef, rt, base=det, changed_nets=touched)
                 wires = detail.def_wires(det)
@@ -213,7 +216,8 @@ def flow(a):
                 t_det = sta.analyze(net, lib, a.clock_ns, pl, lef["macros"], rt["net_len"], parasitics=par)
             rep["eco"] = eco | {"nets_rerouted": len(touched), "wns_reextracted_ns": t_det["wns_ns"],
                                 "shorts": det["shorts"], "opens": det["opens"], "via_spacing": det["via_spacing"]}
-            log(f"      ECO: {eco['cells_resized']} cells upsized in place, {len(touched)} nets rerouted; extracted WNS "
+            log(f"      ECO: {eco['cells_resized']} cells upsized ({eco['cells_pushed']} neighbours pushed), "
+                f"{eco.get('buffers_added', 0)} isolation buffers, {len(touched)} nets rerouted; extracted WNS "
                 f"{eco['wns_before_ns']:+.3f} -> {t_det['wns_ns']:+.3f} ns; {det['shorts']} shorts, {det['opens']} opens")
             rep["verify_eco"], _ = simulate("re-verified after the ECO")
         rep["sta_detailed"] = _summary(t_det)
