@@ -21,7 +21,7 @@ Verilog ─► lint + synthesis ─► gate-level simulation ─► floorplan �
 | Constraints (SDC) | back | Reads the everyday SDC subset: `create_clock` (several, with `-waveform`), per-port `set_input_delay` / `set_output_delay` (`-clock`, `-max` / `-min`), `set_driving_cell`, `set_load`, `set_false_path` and `set_multicycle_path` with any of `-from` / `-through` / `-to` (multicycle with SDC's hold-edge rule), `set_clock_groups`, `set_clock_uncertainty`, `set` / `expr`, and `get_ports` / `get_cells` / `get_nets` / `get_clocks` / `all_*` queries. `get_cells` matches flip-flops by their RTL register name (`row[0].col[1].pe.acc[3]`). Unsupported commands are errors, not silently dropped. Without a file, the default is a budget: inputs arrive at `io-budget` × period through a `BUF_X4`, outputs must be ready as early into 4 fF. Port paths are timed for setup and hold and port nets are buffered like internal ones | `sdc.py`, `sta.py` |
 | Clock tree + buffers | back | Clock-tree synthesis: each clock's flip-flops are split by recursive median bisection into groups of ≤ 16 under a `CLKBUF_X3`, level by level up to the clock pin. Design-rule repair: nets driving > 16 pins get a `BUF_X4` tree, then drivers still over the slew or capacitance limit are upsized. Hold fixing: `BUF_X1` delay cells in front of flip-flops whose data arrives too early, where setup slack allows. **Useful skew** (when setup fails, before sizing): `CLKBUF_X1` chains on the clock pins of flip-flops capturing near-critical paths, worth half the gap between their capture and launch slack; a round is kept only if WNS improves with no new hold failures, and it stops once setup is met. **Setup repair picks its strategy by outcome**: gate sizing alone and useful skew + sizing both run from the same snapshot; each candidate runs the whole rest of the back end (hold repair, routing with congestion re-placement, post-route repair, power) and the better final WNS wins, then the lower power, then area; the winner's finished state is kept, not recomputed | `buffer.py`, `size.py` |
 | Timing repair | back | Gate sizing: worst-slack cells move up the library's drive strengths (X1 → X2 → X4…) in batches kept only if WNS improves; runs after buffering and again on routed lengths | `size.py` |
-| Detailed routing | back | **ECO**: when setup fails on extracted wires, critical cells are upsized where they fit in their row and only their nets are rerouted (`detail.route(base=…, changed_nets=…)`). `--detail`: **track assignment** puts each straight run of 2+ gcells of a global route on a layer and track of its panel (left-edge packing, long runs on metal5/6); a compiled maze router then grows each net's tree on the metal2–6 track grid inside its global route, preferring its assigned tracks, and negotiates shared nodes away (PathFinder) until there are no shorts. Cut spacing is negotiated too (cuts one site apart on via1/2/4/5), and pins are reached inside their metal1 shapes. Checked for shorts, opens, off-track wires, cut spacing and off-shape pin access; wires and vias are written to the DEF. **Extraction**: per-layer R and C from the tech LEF give each routed net its capacitance and the Elmore delay to every sink, and timing reruns on them | `detail.py`, `layout.py`, `sta.py` |
+| Detailed routing | back | **ECO**: when setup fails on extracted wires, critical cells are upsized into their row gap, then (if setup still fails) by pushing up to four row neighbours aside; if it still fails, sinks with slack to spare move behind a new buffer next to the driver (load isolation). Only the nets on resized, pushed or new cells are rerouted (`detail.route(base=…, changed_nets=…)`). `--detail`: **track assignment** puts each straight run of 2+ gcells of a global route on a layer and track of its panel (left-edge packing, long runs on metal5/6); a compiled maze router then grows each net's tree on the metal2–6 track grid inside its global route, preferring its assigned tracks, and negotiates shared nodes away (PathFinder) until there are no shorts. Cut spacing is negotiated too (cuts one site apart on via1/2/4/5), and pins are reached inside their metal1 shapes. Checked for shorts, opens, off-track wires, cut spacing and off-shape pin access; wires and vias are written to the DEF. **Extraction**: per-layer R and C from the tech LEF give each routed net its capacitance and the Elmore delay to every sink, and timing reruns on them | `detail.py`, `layout.py`, `sta.py` |
 | Global routing | back | Gcell grid with track capacities from metal2–6 pitches; MST net decomposition; L-shape initial routes; negotiated rip-up and reroute (PathFinder) with A*. Pattern routing and A* run as numba kernels (routes identical to the earlier Python router) | `route.py` |
 | Power | back | Switching power from simulated toggle rates on routed net capacitance, clock-tree power (every clock net switches twice a cycle), Liberty leakage | `power.py` |
 | Outputs | back | DEF (opens in KLayout or OpenROAD), layout and congestion SVGs, JSON report | `layout.py` |
@@ -83,7 +83,7 @@ times at 625 MHz instead of 645: the uncertainty alone, as 1.549 + 0.050 ns = 1.
 | Runtime, whole flow | 11 s | 29 s |
 | Detailed routing (`--detail`) | 13,078 nets on metal2–6: **0 shorts, 0 opens, 0 cut-spacing**, all pins inside their shapes; 140.0 mm, 110k vias; flow 54 s | 12,038 nets: **0 shorts, 0 opens, 0 cut-spacing**, all pins inside their shapes; 201.5 mm, 125k vias; flow 150 s |
 | Timing on extracted wires (with neighbour coupling) | 644.7 MHz (global wire model 645.4) | 505.5 MHz (503.4) |
-| Post-route ECO (`--detail`, when extracted setup fails) | 2×2 pushed 50 ps: −50 → −4 ps, 44 cells grown in place, 133 nets rerouted, still clean; 4×4 at 1.2 ns: −7 → −6 ps (no room left) | – |
+| Post-route ECO (`--detail`, when extracted setup fails) | 4×4 at 1.2 ns: −6.8 → **+1.4 ps** (13 cells grown, 8 neighbours pushed, 67 nets rerouted); 2×2 pushed 50 ps: −50 → +7 ps; still clean | SIMT at 1.95 / 1.8 ns: −14.4 → +13.8 ps, −7.6 → +18.7 ps (in place only) |
 
 Before I/O constraints the ports were ideal (arrival 0, infinite drive), which reported 651 / 587 MHz.
 The systolic array loses only 1% once its inputs are registered. SIMT's 587 MHz relied on
@@ -199,13 +199,28 @@ Red is the post-route critical path.
   extractor adds ε₀·3.9·thickness/spacing per µm for each neighbouring track used by another net
   (silicon dioxide, quiet neighbours, no fringe to neighbours or other layers). With it, timing on
   extracted wires agrees with the global wire model within 0.5% (without it: 3–8% fast).
-- **The post-route ECO only grows cells in place.** When setup fails on extracted wires, critical
-  cells are upsized only if the wider cell fits in its row's free sites (no other cell moves), and
-  only the nets on them are rerouted. With room it works: on a 2×2 array pushed 50 ps past its
-  extracted fmax, 44 cells and their 133 nets recovered 46 ps, 3,096 of 3,153 other nets kept
-  identical wires, and the layout stayed clean. At the 4×4 array's 1.2 ns it recovers 1 ps of 7:
-  sizing before routing had already upsized the critical cells (8 at maximum size) and 13 had no
-  free site beside them. Buffer insertion or moving neighbours would be the next ECO moves.
+- **Post-route ECO: three moves, cheapest first.** When setup fails on extracted wires, critical
+  cells grow into their own row gap; if that is not enough, a second pass lets a cell push up to
+  four row neighbours aside (fewest moved, then least motion); if setup still fails, load
+  isolation puts the sinks with ≥ 50 ps to spare behind a `BUF_X1` on the free sites nearest
+  the driver. Every step is judged on extracted timing and only the touched nets are rerouted.
+  Re-extracted WNS, ps:
+
+  | case (before) | in place only | + pushing | + isolation |
+  |---|---|---|---|
+  | 4×4 at 1.2 ns (−6.8) | −6.2 | **+1.4** | (not needed) |
+  | SIMT at 1.95 ns (−14.4) | +13.8 | +13.8 | (not needed) |
+  | SIMT at 1.7 ns (−54.3) | −43.9 | −43.9 | **−41.4** |
+  | 4×4 at 1.1 ns (−100.3) | −100.3 (728 cells at max size) | −100.3 | **−90.5** |
+
+  Pushing straight away (no in-place pass first) did worse on SIMT (+10.7 vs +13.8 at 1.95 ns):
+  it grows a different set of cells and moves wires that did not need to move. Isolation first
+  timed split nets on their pin bounding box and was badly fooled: a 10-sink net predicted
+  +7.6 ps re-extracted at −33 ps, because the new net's real route was far longer than its box.
+  Split nets are now timed on their box times the original net's routed-length/box ratio, which
+  fixed that case (+9.1 predicted, +11.5 extracted) but still reads optimistic on SIMT at 1.7 ns
+  (−35.5 predicted, −41.4 extracted). On the 4×4 at 1.2 ns isolation alone does nothing: its
+  failing nets carry 0.3–3.6 fF of wire, so there is no load to take off the driver.
 - **GPU placement is untested.** `--device cuda` moves global placement's tensors to the GPU, but
   this repository has only been run on CPU; timing and routing have no GPU path.
 - **Clock tree is geometric, not skew-balanced, on purpose.** Median bisection leaves
@@ -241,9 +256,9 @@ Red is the post-route critical path.
 
 ## Roadmap
 
-1. ECO moves beyond in-place resizing: buffer insertion on long extracted nets, shifting neighbours.
-2. Validate `--device cuda` on a GPU, then GPU kernels for timing and routing if placement alone
+1. Validate `--device cuda` on a GPU, then GPU kernels for timing and routing if placement alone
    does not carry designs above 100k cells.
+2. ECO: repeaters on long nets (not just load isolation), and moving cells across rows.
 
 ## License
 
