@@ -407,7 +407,8 @@ def test_eco_isolates_resizes_and_reroutes_only_touched_nets(lib, tmp_path):
         assert pl.flip[b] == (round((pl.y[b] - pl.core[1]) / lef["site"][1]) % 2 == 1)
     r, cells = size.eco_resize(net, lib, lef, pl, T, par, rt["net_len"])
     moved = np.flatnonzero(pl.x[:len(x0)] != x0)
-    assert cells and set(moved) <= cells                       # only resized or pushed cells move
+    assert cells or r["wns_before_ns"] >= 0                    # resizing acts only if isolation left setup failing
+    assert set(moved) <= cells                                 # only resized or pushed cells move
     for row in np.unique(pl.y):                                # still legal: no overlaps
         i = np.where(pl.y == row)[0]
         o = np.argsort(pl.x[i])
