@@ -94,3 +94,70 @@ def close_setup(net, lib, lef, pl, period_ns, judge, skew=True, sizing=True, log
     r, t, state = runs[pick]
     buffer.restore(net, pl, state)
     return {"chosen": pick, "candidates": {k: out(k) for k in runs}} | {k: v for k, v in r.items() if k != "outcome"}, t
+
+
+def eco_resize(net, lib, lef, pl, period_ns, parasitics, net_len=None, max_rounds=20, log=None) -> tuple[dict, set]:
+    """ECO timing repair after detailed routing: upsize cells on negative-slack nets using timing on
+    the extracted wires, accepting a resize only if the wider cell fits in its row by growing into
+    free sites on either side (no other cell moves). Batches are kept only if WNS improves.
+    Returns (report, resized cells); the caller reroutes the nets on those cells and re-extracts.
+    shortcut: the extracted delays keep the old sink pin capacitances until that re-extraction."""
+    macros = lef["macros"]
+    run = lambda: sta.analyze(net, lib, period_ns, pl, macros, net_len, hold=False, parasitics=parasitics)
+    t = run()
+    start = t["wns_ns"]
+    resized, batch_frac = set(), 0.25
+    blocked = {"max_size": set(), "no_room": set()}  # why critical cells could not grow
+
+    def room(c, w2):
+        """New x for cell c at width w2 inside its row gap, or None."""
+        row = np.flatnonzero(np.isclose(pl.y, pl.y[c]))
+        left = max([pl.x[k] + pl.w[k] for k in row if pl.x[k] < pl.x[c]], default=pl.core[0])
+        right = min([pl.x[k] for k in row if pl.x[k] > pl.x[c]], default=pl.core[2])
+        if pl.x[c] + w2 <= right + 1e-9:
+            return pl.x[c]
+        x = right - w2
+        return x if x >= left - 1e-9 else None
+
+    for _ in range(max_rounds):
+        if t["wns_ns"] >= 0:
+            break
+        ns = t["net_slack"]
+        crit = []
+        for c, (_, typ) in enumerate(net.cells):
+            outs = [net.pins[c][p.name] for p in lib[typ].outputs() if p.name in net.pins[c]]
+            s_ = min((ns.get(n, np.inf) for n in outs), default=np.inf)
+            if s_ < 0:
+                if _bigger(lib, typ):
+                    crit.append((s_, c))
+                else:
+                    blocked["max_size"].add(c)
+        crit.sort()
+        batch, old = [], {}
+        for _, c in crit[:max(1, int(len(crit) * batch_frac))]:
+            typ2 = _bigger(lib, net.cells[c][1])
+            x2 = room(c, macros[typ2].width)
+            if x2 is None:
+                blocked["no_room"].add(c)
+                continue
+            old[c] = (net.cells[c], pl.x[c], pl.w[c])
+            net.cells[c] = (net.cells[c][0], typ2)
+            pl.x[c], pl.w[c] = x2, macros[typ2].width
+            batch.append(c)
+        if not batch:
+            break
+        t2 = run()
+        if t2["wns_ns"] > t["wns_ns"] + 1e-4:
+            t = t2
+            resized.update(batch)
+            if log:
+                log(f"  eco round: upsized {len(batch)} cells in place, extracted WNS {t['wns_ns']:+.4f} ns")
+        else:
+            for c, (cell, x, w) in old.items():
+                net.cells[c] = cell
+                pl.x[c], pl.w[c] = x, w
+            if len(batch) == 1:
+                break
+            batch_frac /= 2
+    return {"cells_resized": len(resized), "wns_before_ns": start, "wns_after_ns": t["wns_ns"],
+            "blocked_max_size": len(blocked["max_size"] - resized), "blocked_no_room": len(blocked["no_room"] - resized)}, resized

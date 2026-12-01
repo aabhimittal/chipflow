@@ -213,8 +213,10 @@ def assign_tracks(conns, g, R, C):
     return out, {"runs": total, "assigned": assigned}
 
 
-def route(net, lib, pl, lef, rt, iters=40, log=None, track_assign=True) -> dict:
-    """Detailed routing after global routing `rt` (chipflow.route). Returns stats and the wires."""
+def route(net, lib, pl, lef, rt, iters=40, log=None, track_assign=True, base=None, changed_nets=()) -> dict:
+    """Detailed routing after global routing `rt` (chipflow.route). Returns stats and the wires.
+    ECO: with `base` (an earlier result) only `changed_nets` get new pin access and new wires; every
+    other net keeps its pins and wires unless the negotiation has to move it."""
     macros = lef["macros"]
     W, H = pl.die[2], pl.die[3]
     C, R, L = int(W / DX), int(H / DY), len(LAYERS)
@@ -231,6 +233,11 @@ def route(net, lib, pl, lef, rt, iters=40, log=None, track_assign=True) -> dict:
     owner = np.full(N, -1, np.int64)
     at_node = {}                                    # node -> [request index] (several pins of one net may share)
     moved = off_shape = 0
+    changed = set(changed_nets)
+    keep = {n: lst for n, lst in base["pin_of"].items() if n not in changed} if base else {}
+    for n, lst in keep.items():                     # ECO: unchanged nets keep their pin nodes
+        for _, v in lst:
+            owner[v] = n
 
     def clash(r, c, n):
         return any(0 <= rr < R and owner[_node(0, rr, c, R, C)] not in (-1, n) for rr in (r - 1, r + 1))
@@ -241,7 +248,7 @@ def route(net, lib, pl, lef, rt, iters=40, log=None, track_assign=True) -> dict:
     reqs = []                                       # (net, pin, x, y, [(dist2, node)] inside the shape)
     for n in range(net.n_nets):
         ps = ([drv[n]] if n in drv else []) + sinks[n]
-        if len(ps) < 2 or n in net.const:
+        if len(ps) < 2 or n in net.const or n in keep:
             continue
         for p in ps:
             x, y = pl.io[(p[1], p[2])] if p[0] == "port" else pl.pin_xy(p[0], p[1], macros, net.cells[p[0]][1])
@@ -323,7 +330,7 @@ def route(net, lib, pl, lef, rt, iters=40, log=None, track_assign=True) -> dict:
                 break
         moved += best[0] > 0
         put(i, best[1])
-    pins, pin_of = {}, {}
+    pins, pin_of = {}, dict(keep)
     for i, (n, p, *_) in enumerate(reqs):
         pin_of.setdefault(n, []).append((p, int(node_of[i])))
     for n, lst in pin_of.items():
@@ -365,6 +372,13 @@ def route(net, lib, pl, lef, rt, iters=40, log=None, track_assign=True) -> dict:
     sol, grow = {}, {n: 1 for n in pins}
     nets = sorted(pins, key=lambda n: len(guide.get(n, ())))
     todo, pres, hist_log = list(nets), 0.5, []
+    if base:                                        # ECO: start from the earlier wires of unchanged nets
+        sol = {n: base["sol"][n] for n in keep}
+        for nodes, _, vs in sol.values():
+            occ[nodes] += 1
+            np.add.at(vocc, tuple(vs.T), 1)
+        stolen = {n for n, (nodes, _, _) in sol.items() if ((owner[nodes] >= 0) & (owner[nodes] != n)).any()}
+        todo = [n for n in nets if n not in keep or n in stolen]   # changed nets, and wires over their new pins
     empty = np.zeros(0, np.int64)
     for it in range(iters):
         for n in todo:
@@ -393,7 +407,8 @@ def route(net, lib, pl, lef, rt, iters=40, log=None, track_assign=True) -> dict:
         vhist[bad_v] += 1.0
         pres *= 1.5
         todo = [n for n in nets if over[sol[n][0]].any() or (len(sol[n][2]) and bad_v[tuple(sol[n][2].T)].any())]
-    return {"sol": sol, "pins": pins, "pin_of": pin_of, "grid": (L, R, C), "track_assignment": ta_stats,
+    rerouted = sum(it_[1] for it_ in hist_log)
+    return {"sol": sol, "pins": pins, "pin_of": pin_of, "grid": (L, R, C), "track_assignment": ta_stats, "net_routes": rerouted,
             "pin_access_moved": moved, "pin_off_shape": off_shape, "iterations": hist_log, **check(sol, pins, (L, R, C))}
 
 
