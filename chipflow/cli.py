@@ -206,7 +206,7 @@ def flow(a):
             eco, cells = size.eco_resize(net, lib, lef, pl, a.clock_ns, par, rt["net_len"], log=log)
             if eco["wns_after_ns"] < 0:
                 iso, bufs = buffer.eco_isolate(net, lib, lef, pl, a.clock_ns, par, rt["net_len"], log=log)
-                eco, cells = eco | iso | {"wns_after_ns": iso["wns_after_ns"]}, cells | bufs
+                eco, cells = iso | eco | {"wns_after_ns": iso["wns_after_ns"]}, cells | bufs
             touched = {n for c in cells for n in net.pins[c].values() if n not in net.const}
             if cells:
                 det = detail.route(net, lib, pl, lef, rt, base=det, changed_nets=touched)
