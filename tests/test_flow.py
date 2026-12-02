@@ -375,7 +375,18 @@ def test_detailed_routing_is_short_free_connected_and_on_track(lib, tmp_path):
     assert text.count("+ ROUTED") == det["nets"] and "via2_8" in text and "via1_4" in text and "END NETS" in text
 
 
-def test_eco_resizes_in_place_and_reroutes_only_touched_nets(lib, tmp_path):
+def test_eco_room_pushes_neighbours_only_when_needed():
+    from types import SimpleNamespace
+    # one row, 10 sites of 1 um: cells at [0,2) [2,4) [5,7)
+    pl = SimpleNamespace(x=np.array([0.0, 2.0, 5.0]), y=np.zeros(3), w=np.array([2.0, 2.0, 2.0]), core=(0.0, 0.0, 10.0, 1.4))
+    assert size._room(pl, 1.0, 0, 4.0, 0) is None              # no own gap: in place fails
+    assert size._room(pl, 1.0, 0, 4.0, 4) == {0: 0.0, 1: 4.0, 2: 6.0}   # cell 1 then cell 2 pushed right
+    assert size._room(pl, 1.0, 2, 3.0, 0) == {2: 5.0}           # own gap on the right is enough
+    assert size._room(pl, 1.0, 1, 5.0, 4) == {1: 2.0, 2: 7.0}   # left is a wall: only the right side gives
+    assert size._room(pl, 1.0, 2, 7.0, 4) is None               # the row is too full
+
+
+def test_eco_isolates_resizes_and_reroutes_only_touched_nets(lib, tmp_path):
     from chipflow import buffer, detail
     p = {"N": 2, "REG_IN": 1}
     net, _ = synth.synthesize([designs.DESIGN_DIR / "systolic_array.v"], "systolic_array", p, tmp_path)
@@ -390,14 +401,20 @@ def test_eco_resizes_in_place_and_reroutes_only_touched_nets(lib, tmp_path):
     T = round(1000 / sta.analyze(net, lib, 2.0, pl, m, rt["net_len"], parasitics=par)["fmax_mhz"] - 0.05, 3)
     before = sta.analyze(net, lib, T, pl, m, rt["net_len"], parasitics=par)["wns_ns"]
     x0 = pl.x.copy()
+    r2, bufs = buffer.eco_isolate(net, lib, lef, pl, T, par, rt["net_len"])
+    assert bufs and r2["wns_after_ns"] > before
+    for b in bufs:                                             # buffers sit on free sites of a row, correctly flipped
+        assert pl.flip[b] == (round((pl.y[b] - pl.core[1]) / lef["site"][1]) % 2 == 1)
     r, cells = size.eco_resize(net, lib, lef, pl, T, par, rt["net_len"])
-    moved = np.flatnonzero(pl.x != x0)
-    assert cells and set(moved) <= cells                       # only resized cells may shift, inside their row gap
+    moved = np.flatnonzero(pl.x[:len(x0)] != x0)
+    assert cells or r["wns_before_ns"] >= 0                    # resizing acts only if isolation left setup failing
+    assert set(moved) <= cells                                 # only resized or pushed cells move
     for row in np.unique(pl.y):                                # still legal: no overlaps
         i = np.where(pl.y == row)[0]
         o = np.argsort(pl.x[i])
         assert np.all(pl.x[i][o][1:] >= pl.x[i][o][:-1] + pl.w[i][o][:-1] - 1e-6)
-    touched = {n for c in cells for n in net.pins[c].values() if n in det["sol"]}
+    cells |= bufs
+    touched = {n for c in cells for n in net.pins[c].values() if n not in net.const}
     det2 = detail.route(net, lib, pl, lef, rt, base=det, changed_nets=touched)
     assert det2["shorts"] == det2["opens"] == det2["off_track"] == det2["via_spacing"] == det2["pin_off_shape"] == 0
     kept = [n for n in det["sol"] if n not in touched]
