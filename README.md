@@ -72,18 +72,18 @@ times at 625 MHz instead of 645: the uncertainty alone, as 1.549 + 0.050 ns = 1.
 | Gate-level verification, before and after back-end edits | 1,024 outputs, 0 mismatches | 50,688 lane outputs, 0 mismatches |
 | Core (60% utilization) | 166 × 167 µm | 169 × 169 µm |
 | I/O budget | 30% of the cycle each side, `BUF_X4` input drivers | same |
-| Clock tree | 68 `CLKBUF_X3`, **skew 19 ps** | 136 `CLKBUF_X3`, **skew 27 ps** |
+| Clock tree | 68 `CLKBUF_X3`, **skew 19 ps** | 136 `CLKBUF_X3`, **skew 30 ps** |
 | Design-rule repair | 97 nets buffered (208 `BUF_X4`); slew/cap violations 17/65 → **0/0** | 235 nets buffered (814 `BUF_X4`, including the instruction ports), 67 drivers upsized; 614/234 → **0/0** |
-| Routed fmax at 2.0 / 3.0 ns | **645 MHz** | **503 MHz** |
+| Routed fmax at 2.0 / 3.0 ns | **645 MHz** | **502 MHz** |
 | Hold, worst slack | +0.133 ns, no delay buffers needed | +0.115 ns, none needed |
-| Tightest clock met after routing | **1.2 ns (834 MHz)**: useful skew (1,020 clock buffers) + 432 cells upsized. Sizing alone: 1.4 ns (715 MHz) | **1.9 ns (528 MHz)**; misses 1.8 ns by 2 ps |
-| Setup repair the flow keeps at 1.4 / 1.9 ns (judged on the finished back end) | sizing: 6.11 mW (the routed estimate equals the final power) instead of useful skew at 6.21 mW | sizing: 254 upsized, 7.75 mW, instead of skew + sizing at 8.95 mW |
+| Tightest clock met after routing | **1.2 ns (837 MHz)**: useful skew (1,020 clock buffers) + 424 cells upsized. Sizing alone: 1.4 ns (715 MHz) | **1.8 ns (557 MHz)**: useful skew + sizing; misses 1.7 ns by 51 ps |
+| Setup repair the flow keeps at 1.4 / 1.9 ns (judged on the finished back end) | sizing: 6.11 mW (the routed estimate equals the final power) instead of useful skew at 6.27 mW | sizing: 239 upsized, 7.73 mW, instead of skew + sizing at 8.24 mW |
 | Critical path | 29 stages, register → signed multiplier → adder → accumulator | 33 stages, issue register → buffer trees → decode → register-file read → ALU |
 | Power at the target clock | 4.18 mW | 5.00 mW |
-| Runtime, whole flow | 11 s | 29 s |
-| Detailed routing (`--detail`) | 13,078 nets on metal2–6: **0 shorts, 0 opens, 0 cut-spacing**, all pins inside their shapes; 140.0 mm, 110k vias; flow 54 s | 12,038 nets: **0 shorts, 0 opens, 0 cut-spacing**, all pins inside their shapes; 201.5 mm, 125k vias; flow 150 s |
-| Timing on extracted wires (with neighbour coupling) | 644.7 MHz (global wire model 645.4) | 505.5 MHz (503.4) |
-| Post-route ECO (`--detail`, when extracted setup fails) | 4×4 at 1.2 ns: −6.8 → **+1.4 ps** (13 cells grown, 8 neighbours pushed, 67 nets rerouted); 2×2 pushed 50 ps: −50 → +7 ps; still clean | SIMT at 1.95 / 1.8 ns: −14.4 → +13.8 ps, −7.6 → +18.7 ps (in place only) |
+| Runtime, whole flow | 12 s | 31 s |
+| Detailed routing (`--detail`) | 13,078 nets on metal2–6: **0 shorts, 0 opens, 0 cut-spacing**, all pins inside their shapes; 139.9 mm, 110k vias; flow 60 s | 12,038 nets: **0 shorts, 0 opens, 0 cut-spacing**, all pins inside their shapes; 201.6 mm, 125k vias; flow 146 s |
+| Timing on extracted wires (with neighbour coupling) | 644.7 MHz (global wire model 645.4) | 499.3 MHz (502.3) |
+| Post-route ECO (`--detail`, when extracted setup fails) | 4×4 at 1.2 ns: −9.3 → **+2.0 ps** (14 cells grown in place, 44 nets rerouted); 2×2 pushed 50 ps: −50 → +11 ps with neighbour pushing; still clean | at 1.7 ns: −49 → −35 ps (13 cells grown, 3 isolation buffers); 1.8 ns meets before any ECO |
 
 Before I/O constraints the ports were ideal (arrival 0, infinite drive), which reported 651 / 587 MHz.
 The systolic array loses only 1% once its inputs are registered. SIMT's 587 MHz relied on
@@ -170,6 +170,15 @@ Red is the post-route critical path.
   changed SIMT from 503.4 to 500.1 MHz. The core-bound clamps had always wrapped Python floats in
   `torch.tensor(x)`, which is float32 by default; writing the bounds as float64 moved cells at the
   core edge by a hair. The float32 scalars are kept, with a comment, so results stay identical.
+- **A sort that depended on the CPU.** CI failed on some runners and passed on others for the
+  same commit. Fingerprinting every stage on six runners split them by AVX-512 support, first
+  diverging at legalization: two cells had swapped rows. NumPy's default `argsort` dispatches to
+  different AVX2 and AVX-512 sorting kernels that break ties differently, and cells clamped to
+  the same x at the core edge tie. Forcing PyTorch, MKL, oneDNN, OpenBLAS and numba to AVX2
+  changed nothing; disabling NumPy's AVX-512 targets reproduced the AVX2 runners exactly. A
+  stable sort makes every runner agree. It moved results by under 0.7% (SIMT 503.4 → 502.3 MHz,
+  8×8 561.6 → 558.0, 4×4 at 1.2 ns 833.7 → 836.8; the 4×4 at 2.0 ns is unchanged), and it
+  exposed an ECO bug: a rejected isolation trial left a length estimate for a deleted net.
 - **A cut-spacing rule a path broke with itself.** After the router learned to keep other nets'
   cuts apart, a few violations remained, all within one net: a horizontal metal3 wire cannot change
   rows, so a one-row shift went down to metal2, one row along, and back up, leaving two via2 cuts
@@ -198,7 +207,7 @@ Red is the post-route critical path.
 - **Coupling is a parallel-plate estimate.** The LEF has area and fringe capacitance only; the
   extractor adds ε₀·3.9·thickness/spacing per µm for each neighbouring track used by another net
   (silicon dioxide, quiet neighbours, no fringe to neighbours or other layers). With it, timing on
-  extracted wires agrees with the global wire model within 0.5% (without it: 3–8% fast).
+  extracted wires agrees with the global wire model within 0.6% (without it: 3–8% fast).
 - **Post-route ECO: three moves, cheapest first.** When setup fails on extracted wires, critical
   cells grow into their own row gap; if that is not enough, a second pass lets a cell push up to
   four row neighbours aside (fewest moved, then least motion); if setup still fails, load
@@ -208,23 +217,33 @@ Red is the post-route critical path.
 
   | case (before) | in place only | + pushing | + isolation |
   |---|---|---|---|
-  | 4×4 at 1.2 ns (−6.8) | −6.2 | **+1.4** | (not needed) |
-  | SIMT at 1.95 ns (−14.4) | +13.8 | +13.8 | (not needed) |
-  | SIMT at 1.7 ns (−54.3) | −43.9 | −43.9 | **−41.4** |
-  | 4×4 at 1.1 ns (−100.3) | −100.3 (728 cells at max size) | −100.3 | **−90.5** |
+  | 2×2 pushed 50 ps (−50.2) | −4.1 | **+11.2** (4 pushed) | (not needed) |
+  | 4×4 at 1.2 ns (−9.3) | **+2.0** | (not needed) | (not needed) |
+  | SIMT at 1.7 ns (−49.2) | −39.1 | −39.1 | **−34.9** |
+  | 4×4 at 1.1 ns (−95.8) | −95.8 (747 cells at max size) | −95.8 | **−84.0** |
 
-  Pushing straight away (no in-place pass first) did worse on SIMT (+10.7 vs +13.8 at 1.95 ns):
-  it grows a different set of cells and moves wires that did not need to move. Isolation first
-  timed split nets on their pin bounding box and was badly fooled: a 10-sink net predicted
-  +7.6 ps re-extracted at −33 ps, because the new net's real route was far longer than its box.
-  Split nets are now timed on their box times the original net's routed-length/box ratio, which
-  fixed that case (+9.1 predicted, +11.5 extracted) but still reads optimistic on SIMT at 1.7 ns
-  (−35.5 predicted, −41.4 extracted). On the 4×4 at 1.2 ns isolation alone does nothing: its
+  Earlier placements (before the stable legalization order below, so a different tie order)
+  shaped the design: there the 4×4 at 1.2 ns needed pushing (−6.2 in place, +1.4 with it), and
+  pushing straight away without an in-place pass did worse on SIMT (+10.7 vs +13.8 ps at
+  1.95 ns), because it grows a different set of cells and moves wires that did not need to move.
+  Isolation first timed split nets on their pin bounding box and was badly fooled: a 10-sink net
+  predicted +7.6 ps re-extracted at −33 ps, because the new net's real route was far longer than
+  its box. Split nets are now timed on their box times the original net's routed-length/box
+  ratio, which fixed that case (+9.1 predicted, +11.5 extracted); on SIMT at 1.7 ns it now reads
+  −33.2 predicted, −34.9 extracted. On the 4×4 at 1.2 ns isolation alone does nothing: its
   failing nets carry 0.3–3.6 fF of wire, so there is no load to take off the driver.
+- **Two ECO moves measured and not built.** *Repeaters:* the largest extracted wire delay on a
+  failing net is 6 ps on the 4×4 (115 µm) and 30 ps on SIMT (300 µm); wire is 0.9% and 3% of the
+  critical paths (11.5 of 1,300 ps; 57.5 of 1,826 ps). Splitting a 30 ps wire saves ~15 ps and a
+  repeater costs about as much, so nothing is left to gain below millimetre nets. *Moving cells
+  across rows* (to the nearest free sites within 5 µm) was written and moved nothing: free sites
+  existed for 315 of 454 room-blocked cells on the 4×4 at 1.1 ns, but 21 of its 23 worst-path
+  cells were already at maximum size, and on SIMT at 1.7 ns no growth after the first round
+  improved WNS. Room was not the limit, so it was removed.
 - **GPU placement is untested.** `--device cuda` moves global placement's tensors to the GPU, but
   this repository has only been run on CPU; timing and routing have no GPU path.
 - **Clock tree is geometric, not skew-balanced, on purpose.** Median bisection leaves
-  19 / 27 ps of skew. Measured on the routed critical paths, the capturing flip-flop's clock arrives
+  19 / 30 ps of skew. Measured on the routed critical paths, the capturing flip-flop's clock arrives
   6.7 / 10.3 ps *after* the launching one's: skew is lending the slowest path time. A zero-skew tree
   would cost ~0.5% fmax, and even fully adverse skew is 1.2–1.4% of the path, with hold margin
   above 100 ps. Skew does grow with the die: an 8×8 array (51k cells, 2,688 flip-flops, 272 clock
@@ -258,7 +277,6 @@ Red is the post-route critical path.
 
 1. Validate `--device cuda` on a GPU, then GPU kernels for timing and routing if placement alone
    does not carry designs above 100k cells.
-2. ECO: repeaters on long nets (not just load isolation), and moving cells across rows.
 
 ## License
 
