@@ -49,6 +49,13 @@ def test_systolic_gate_level_matches_golden_matmul(lib, sa2):
     assert res["checked"] == 256 and res["mismatches"] == 0
 
 
+def test_retimed_systolic_moves_flip_flops_and_still_matches(lib, sa2, tmp_path):
+    net, rep = synth.synthesize([designs.DESIGN_DIR / "systolic_array.v"], "systolic_array", {"N": 2}, tmp_path, retime=True)
+    assert rep["flip_flops"] > sa2[1]["flip_flops"]          # registers pushed into the multiply-accumulate logic
+    res = designs.systolic_tb(sim.Simulator(net, lib), {"N": 2}, np.random.default_rng(0))
+    assert res["checked"] == 256 and res["mismatches"] == 0
+
+
 def test_simt_gate_level_matches_golden_isa(lib, tmp_path):
     p = {"LANES": 2, "WARPS": 2, "REGS": 8, "W": 16}
     net, _ = synth.synthesize([designs.DESIGN_DIR / "simt_core.v"], "simt_core", p, tmp_path)

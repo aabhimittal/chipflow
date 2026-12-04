@@ -37,8 +37,9 @@ class Netlist:
         return drv, sinks
 
 
-def synthesize(sources, top: str, params: dict | None = None, workdir: str | Path = ".") -> tuple[Netlist, dict]:
-    """Run Yosys (YoWASP build) and return the flat netlist plus a front-end report."""
+def synthesize(sources, top: str, params: dict | None = None, workdir: str | Path = ".", retime: bool = False) -> tuple[Netlist, dict]:
+    """Run Yosys (YoWASP build) and return the flat netlist plus a front-end report. retime: let abc move
+    plain flip-flops across logic (ones with enables or resets stay put), which changes their count."""
     wd = Path(workdir).resolve()
     wd.mkdir(parents=True, exist_ok=True)
     # YoWASP's WASI sandbox only sees its working directory: stage every input there
@@ -52,7 +53,8 @@ def synthesize(sources, top: str, params: dict | None = None, workdir: str | Pat
     script = (
         "".join(f"read_verilog -sv {s}\n" for s in srcs) + chp +
         f"hierarchy -check -top {top}\nrename -top {top}\ncheck\n"   # chparam before hierarchy dodges a 0.71 assert
-        f"synth -top {top}\ndfflibmap -liberty {lib}\nabc -liberty {lib}\n"
+        f"synth -top {top}\n" + ("abc -dff -D 1\n" if retime else "") +   # retime: move flip-flops for the shortest cycle
+        f"dfflibmap -liberty {lib}\nabc -liberty {lib}\n"
         f"flatten\nopt_clean\nsetundef -zero\nhilomap -singleton -hicell LOGIC1_X1 Z -locell LOGIC0_X1 Z\n"  # no -purge: SDC matches the RTL wire names
         f"stat -liberty {lib}\nwrite_json netlist.json\nwrite_verilog -noattr netlist.v\n")
     (wd / "synth.ys").write_text(script)
