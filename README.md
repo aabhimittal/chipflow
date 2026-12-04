@@ -83,7 +83,7 @@ times at 625 MHz instead of 645: the uncertainty alone, as 1.549 + 0.050 ns = 1.
 | Runtime, whole flow | 12 s | 31 s |
 | Detailed routing (`--detail`) | 13,078 nets on metal2–6: **0 shorts, 0 opens, 0 cut-spacing**, all pins inside their shapes; 139.9 mm, 110k vias; flow 60 s | 12,038 nets: **0 shorts, 0 opens, 0 cut-spacing**, all pins inside their shapes; 201.6 mm, 125k vias; flow 146 s |
 | Timing on extracted wires (with neighbour coupling) | 644.7 MHz (global wire model 645.4) | 499.3 MHz (502.3) |
-| Post-route ECO (`--detail`, when extracted setup fails) | 4×4 at 1.2 ns: −9.3 → **+2.0 ps** (14 cells grown in place, 44 nets rerouted); 2×2 pushed 50 ps: −50 → +11 ps with neighbour pushing; still clean | at 1.7 ns: −49 → −35 ps (13 cells grown, 3 isolation buffers); 1.8 ns meets before any ECO |
+| Post-route ECO (`--detail`, when extracted setup or hold fails) | 4×4 at 1.2 ns: −9.3 → **+2.0 ps** (14 cells grown in place, 44 nets rerouted); 2×2 pushed 50 ps: −50 → +11 ps with neighbour pushing; still clean | at 1.7 ns: −49 → −35 ps (13 cells grown, 3 isolation buffers); 1.8 ns meets before any ECO |
 
 Before I/O constraints the ports were ideal (arrival 0, infinite drive), which reported 651 / 587 MHz.
 The systolic array loses only 1% once its inputs are registered. SIMT's 587 MHz relied on
@@ -208,12 +208,15 @@ Red is the post-route critical path.
   extractor adds ε₀·3.9·thickness/spacing per µm for each neighbouring track used by another net
   (silicon dioxide, quiet neighbours, no fringe to neighbours or other layers). With it, timing on
   extracted wires agrees with the global wire model within 0.6% (without it: 3–8% fast).
-- **Post-route ECO: three moves, cheapest first.** When setup fails on extracted wires, critical
-  cells grow into their own row gap; if that is not enough, a second pass lets a cell push up to
+- **Post-route ECO: three setup moves, cheapest first, then hold.** When setup fails on extracted
+  wires, critical cells grow into their own row gap; if that is not enough, a second pass lets a cell push up to
   four row neighbours aside (fewest moved, then least motion); if setup still fails, load
   isolation puts the sinks with ≥ 50 ps to spare behind a `BUF_X1` on the free sites nearest
-  the driver. Every step is judged on extracted timing and only the touched nets are rerouted.
-  Re-extracted WNS, ps:
+  the driver. Hold comes last, because none of the setup moves is hold-checked: flip-flops still
+  failing hold on extracted wires get `BUF_X1` delay chains on the free sites nearest their D pin
+  (the pre-route hold fix re-legalizes every cell, which would break the routing). Every step is
+  judged on extracted timing and only the touched nets are rerouted. On the 4×4 at 1.1 ns, one
+  hold buffer takes WHS from −3.8 to +13.4 ps (setup unchanged). Re-extracted WNS, ps:
 
   | case (before) | in place only | + pushing | + isolation |
   |---|---|---|---|
@@ -243,11 +246,11 @@ Red is the post-route critical path.
 - **GPU placement is untested.** `--device cuda` moves global placement's tensors to the GPU, but
   this repository has only been run on CPU; timing and routing have no GPU path.
 - **Clock tree is geometric, not skew-balanced, on purpose.** Median bisection leaves
-  19 / 30 ps of skew. Measured on the routed critical paths, the capturing flip-flop's clock arrives
-  6.7 / 10.3 ps *after* the launching one's: skew is lending the slowest path time. A zero-skew tree
-  would cost ~0.5% fmax, and even fully adverse skew is 1.2–1.4% of the path, with hold margin
+  19 / 30 ps of skew. Measured on the routed critical paths (re-measured after the stable legalization order), the capturing flip-flop's clock arrives
+  6.7 / 9.2 ps *after* the launching one's: skew is lending the slowest path time. A zero-skew tree
+  would cost ~0.5% fmax, and even fully adverse skew is 1.2–1.5% of the path, with hold margin
   above 100 ps. Skew does grow with the die: an 8×8 array (51k cells, 2,688 flip-flops, 272 clock
-  buffers) has 68 ps, but its critical path still sees +1.2 ps. Since zero skew shifts every
+  buffers) has 68 ps, but its critical path still sees +1.7 ps. Since zero skew shifts every
   path's slack by −(capture − launch), it cannot raise WNS above the current critical path's
   slack minus that term: balancing can only lose here. Useful skew, the opposite of balancing,
   is built; it helps where critical paths feed slacker ones (systolic: +17% tightest clock) and
