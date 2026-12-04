@@ -403,6 +403,7 @@ def test_eco_isolates_resizes_and_reroutes_only_touched_nets(lib, tmp_path):
     x0 = pl.x.copy()
     r2, bufs = buffer.eco_isolate(net, lib, lef, pl, T, par, rt["net_len"])
     assert bufs and r2["wns_after_ns"] > before
+    assert max(rt["net_len"]) < net.n_nets                     # rejected trials leave no estimates for deleted nets
     for b in bufs:                                             # buffers sit on free sites of a row, correctly flipped
         assert pl.flip[b] == (round((pl.y[b] - pl.core[1]) / lef["site"][1]) % 2 == 1)
     r, cells = size.eco_resize(net, lib, lef, pl, T, par, rt["net_len"])

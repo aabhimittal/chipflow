@@ -283,6 +283,7 @@ def eco_isolate(net, lib, lef, pl, period_ns, parasitics, net_len=None, margin=0
                 log(f"  eco: buffered {len(movers)} of {len(sinks[n])} sinks off net {n}, extracted WNS {t['wns_ns']:+.4f} ns")
         else:
             restore(net, pl, saved)
+            nl.pop(out, None)                      # the rolled-back net no longer exists
             for k, v in zip((par, nl), saved_par):
                 if v is not None:
                     k[n] = v

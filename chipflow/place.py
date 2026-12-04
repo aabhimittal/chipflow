@@ -210,7 +210,7 @@ def legalize(core, lef, w, h, centers):
                 best, bound = (d, j, pos), min(bound, d)
         return best
 
-    for c in np.argsort(centers[:, 0]):
+    for c in np.argsort(centers[:, 0], kind="stable"):   # stable: numpy's default sort breaks ties per CPU (AVX2 vs AVX-512)
         t = int(round((centers[c, 0] - w[c] / 2 - x0) / sw))
         ty = centers[c, 1] - h[c] / 2
         r0 = int(np.clip(round((ty - y0) / rh), 0, rows - 1))
