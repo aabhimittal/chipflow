@@ -84,7 +84,8 @@ def simt_tb(sim, params: dict, rng, lanes: int = 64, cycles: int = 200) -> dict:
 
 DESIGNS = {
     "systolic": {"sources": [DESIGN_DIR / "systolic_array.v"], "top": "systolic_array",
-                 "params": {"N": 4, "W": 8, "ACC": 24, "REG_IN": 1}, "tb": systolic_tb},
+                 "params": {"N": 4, "W": 8, "ACC": 24, "REG_IN": 1, "REG_OUT": 1}, "tb": systolic_tb,
+                 "retime": True},   # +20% tightest clock (README); SIMT's enable flip-flops do not retime
     "simt": {"sources": [DESIGN_DIR / "simt_core.v"], "top": "simt_core",
              "params": {"LANES": 4, "WARPS": 2, "REGS": 8, "W": 16, "REG_IN": 1}, "tb": simt_tb},
 }
