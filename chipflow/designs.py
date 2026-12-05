@@ -20,7 +20,7 @@ def systolic_tb(sim, params: dict, rng, lanes: int = 64) -> dict:
     zero = np.zeros(n * w, dtype=np.uint64)
     sim.step({"clr": np.array([np.uint64(0xFFFFFFFFFFFFFFFF)]), "a_west": zero, "b_north": zero})
     mask = (1 << w) - 1
-    for s in range(k + 2 * n - 1 + params.get("REG_IN", 0)):  # input registers add a cycle
+    for s in range(k + 2 * n - 1 + params.get("REG_IN", 0) + params.get("REG_OUT", 0)):  # boundary registers add a cycle each
         west = np.concatenate([pack([a[l, i, s - i] & mask if 0 <= s - i < k else 0 for l in range(lanes)], w)
                                for i in range(n)])
         north = np.concatenate([pack([b[l, s - j, j] & mask if 0 <= s - j < k else 0 for l in range(lanes)], w)

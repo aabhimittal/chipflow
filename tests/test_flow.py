@@ -54,6 +54,11 @@ def test_retimed_systolic_moves_flip_flops_and_still_matches(lib, sa2, tmp_path)
     assert rep["flip_flops"] > sa2[1]["flip_flops"]          # registers pushed into the multiply-accumulate logic
     res = designs.systolic_tb(sim.Simulator(net, lib), {"N": 2}, np.random.default_rng(0))
     assert res["checked"] == 256 and res["mismatches"] == 0
+    p = {"N": 2, "REG_OUT": 1}                                 # output registers sit in the logic-free top: retiming keeps them
+    net, _ = synth.synthesize([designs.DESIGN_DIR / "systolic_array.v"], "systolic_array", p, tmp_path / "ro", retime=True)
+    drv, _ = net.drivers_sinks(lib)
+    assert all(drv[n][0] != "port" and lib[net.cells[drv[n][0]][1]].ff for n in net.ports["acc"][1])
+    assert designs.systolic_tb(sim.Simulator(net, lib), p, np.random.default_rng(0))["mismatches"] == 0
 
 
 def test_simt_gate_level_matches_golden_isa(lib, tmp_path):
