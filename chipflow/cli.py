@@ -52,7 +52,7 @@ def flow(a):
     rep = {"design": top, "params": params}
 
     log(f"[1/8] synthesis: {top} {params}")
-    net, rep["synth"] = synth.synthesize(sources, top, params, out)
+    net, rep["synth"] = synth.synthesize(sources, top, params, out, retime=a.retime)
     if a.sdc:   # constraints file; its create_clock sets the period unless --clock-ns is given
         net.io, period = sdc.read(a.sdc, net, lib)
         a.clock_ns = a.clock_ns or period or 2.0
@@ -202,11 +202,18 @@ def flow(a):
             f"{sum(det['wirelength_um'].values()):.0f} um, {sum(det['vias'].values())} vias")
         par = detail.extract(det, net, lib, lef)
         t_det = sta.analyze(net, lib, a.clock_ns, pl, lef["macros"], rt["net_len"], parasitics=par)
-        if a.size and t_det["wns_ns"] < 0:   # ECO on extracted timing: resize, then isolate loads; reroute only the touched nets
-            eco, cells = size.eco_resize(net, lib, lef, pl, a.clock_ns, par, rt["net_len"], log=log)
-            if eco["wns_after_ns"] < 0:
-                iso, bufs = buffer.eco_isolate(net, lib, lef, pl, a.clock_ns, par, rt["net_len"], log=log)
-                eco, cells = iso | eco | {"wns_after_ns": iso["wns_after_ns"]}, cells | bufs
+        need_setup, need_hold = a.size and t_det["wns_ns"] < 0, a.cts and (t_det["whs_ns"] or 0.0) < 0
+        if need_setup or need_hold:   # ECO on extracted timing: resize, isolate loads, then hold buffers; reroute only the touched nets
+            eco, cells = {"cells_resized": 0, "cells_pushed": 0, "wns_before_ns": t_det["wns_ns"], "whs_before_ns": t_det["whs_ns"]}, set()
+            if need_setup:
+                r, cells = size.eco_resize(net, lib, lef, pl, a.clock_ns, par, rt["net_len"], log=log)
+                eco |= r
+                if r["wns_after_ns"] < 0:
+                    iso, bufs = buffer.eco_isolate(net, lib, lef, pl, a.clock_ns, par, rt["net_len"], log=log)
+                    eco, cells = eco | {k: v for k, v in iso.items() if k != "wns_before_ns"}, cells | bufs
+            if a.cts:   # last: the setup moves are not checked against hold
+                h, bufs = buffer.eco_hold(net, lib, lef, pl, a.clock_ns, par, rt["net_len"], log=log)
+                eco, cells = eco | {"hold_buffers": h["buffers_added"]}, cells | bufs
             touched = {n for c in cells for n in net.pins[c].values() if n not in net.const}
             if cells:
                 det = detail.route(net, lib, pl, lef, rt, base=det, changed_nets=touched)
@@ -214,11 +221,12 @@ def flow(a):
                 rep["detail"] = {k: v for k, v in det.items() if k not in ("sol", "pins", "pin_of", "grid")}
                 par = detail.extract(det, net, lib, lef)
                 t_det = sta.analyze(net, lib, a.clock_ns, pl, lef["macros"], rt["net_len"], parasitics=par)
-            rep["eco"] = eco | {"nets_rerouted": len(touched), "wns_reextracted_ns": t_det["wns_ns"],
+            rep["eco"] = eco | {"nets_rerouted": len(touched), "wns_reextracted_ns": t_det["wns_ns"], "whs_reextracted_ns": t_det["whs_ns"],
                                 "shorts": det["shorts"], "opens": det["opens"], "via_spacing": det["via_spacing"]}
             log(f"      ECO: {eco['cells_resized']} cells upsized ({eco['cells_pushed']} neighbours pushed), "
-                f"{eco.get('buffers_added', 0)} isolation buffers, {len(touched)} nets rerouted; extracted WNS "
-                f"{eco['wns_before_ns']:+.3f} -> {t_det['wns_ns']:+.3f} ns; {det['shorts']} shorts, {det['opens']} opens")
+                f"{eco.get('buffers_added', 0)} isolation buffers, {eco.get('hold_buffers', 0)} hold buffers, {len(touched)} nets rerouted; "
+                f"extracted WNS {eco['wns_before_ns']:+.3f} -> {t_det['wns_ns']:+.3f} ns, WHS {eco['whs_before_ns'] or 0:+.3f} -> "
+                f"{t_det['whs_ns'] or 0:+.3f} ns; {det['shorts']} shorts, {det['opens']} opens")
             rep["verify_eco"], _ = simulate("re-verified after the ECO")
         rep["sta_detailed"] = _summary(t_det)
         log(f"      timing on extracted wires: WNS {t_det['wns_ns']:+.3f} ns, fmax {t_det['fmax_mhz']} MHz, WHS {t_det['whs_ns']:+.3f} ns "
@@ -257,6 +265,8 @@ def main(argv=None):
                    help="track assignment + detailed routing on metal2-6, wires in the DEF (about 4x the flow's runtime)")
     f.add_argument("--useful-skew", action=argparse.BooleanOptionalAction, default=True,
                    help="when setup fails, delay capture clocks of critical flip-flops (before sizing)")
+    f.add_argument("--retime", action=argparse.BooleanOptionalAction, default=False,
+                   help="retime flip-flops in synthesis (more flip-flops and area; outputs may lose their registers)")
     f.add_argument("--io", action=argparse.BooleanOptionalAction, default=True, help="time ports with I/O constraints")
     f.add_argument("--io-budget", type=float, default=0.3, help="input and output delay as a fraction of the clock period")
     f.add_argument("--input-driver", default="BUF_X4", help="library cell assumed to drive each input port")

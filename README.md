@@ -14,7 +14,7 @@ Verilog ─► lint + synthesis ─► gate-level simulation ─► floorplan �
 
 | Stage | Front end / back end | What it does | Code |
 |---|---|---|---|
-| Synthesis | front | Yosys (YoWASP build, pip-installable) maps RTL onto Nangate45 cells; lint warnings are reported | `synth.py` |
+| Synthesis | front | Yosys (YoWASP build, pip-installable) maps RTL onto Nangate45 cells; lint warnings are reported. `--retime` lets abc move plain flip-flops across logic first (off by default, see below) | `synth.py` |
 | Verification | front | Bit-parallel gate-level simulator: 64 independent test vectors per pass, cell behavior compiled from the Liberty `function` strings, compared with a Python golden model | `sim.py`, `designs.py` |
 | Floorplan + placement | back | Core sized for a target utilization; global placement minimizes weighted-average wirelength plus an electrostatic density energy (FFT Poisson solve); a gap-filling legalizer snaps cells to rows and sites. **Timing-driven**: near-critical nets are weighted and the design re-placed. **Routability-driven**: cells in congested gcells are inflated and re-placed until routing overflow clears | `place.py` |
 | Static timing | back | Rise/fall propagation with unateness through Liberty NLDM delay and slew tables; Elmore wire delay from placed or routed lengths; propagated clock through the clock tree (latency and skew per flip-flop); setup on latest arrivals, hold on earliest; slew and capacitance limit checks; backward required-time pass for slack on every net; critical path trace. **Path tags**: arrivals are kept per (launch clock, `-from` matches, `-through` crossings), so exceptions are exact per path. **Several clocks**: launch/capture use the most restrictive edge pair over the clocks' common period, hold derives from it, as SDC defines. **Levelized engine**: cells are grouped by logic level and each level is a few numpy operations (all NLDM lookups of the level at once, max per net with the reference engine's tie order); bit-identical to the per-arc Python engine, which stays as the reference and for `-through` exceptions | `sta.py`, `sta_vec.py` |
@@ -83,7 +83,7 @@ times at 625 MHz instead of 645: the uncertainty alone, as 1.549 + 0.050 ns = 1.
 | Runtime, whole flow | 12 s | 31 s |
 | Detailed routing (`--detail`) | 13,078 nets on metal2–6: **0 shorts, 0 opens, 0 cut-spacing**, all pins inside their shapes; 139.9 mm, 110k vias; flow 60 s | 12,038 nets: **0 shorts, 0 opens, 0 cut-spacing**, all pins inside their shapes; 201.6 mm, 125k vias; flow 146 s |
 | Timing on extracted wires (with neighbour coupling) | 644.7 MHz (global wire model 645.4) | 499.3 MHz (502.3) |
-| Post-route ECO (`--detail`, when extracted setup fails) | 4×4 at 1.2 ns: −9.3 → **+2.0 ps** (14 cells grown in place, 44 nets rerouted); 2×2 pushed 50 ps: −50 → +11 ps with neighbour pushing; still clean | at 1.7 ns: −49 → −35 ps (13 cells grown, 3 isolation buffers); 1.8 ns meets before any ECO |
+| Post-route ECO (`--detail`, when extracted setup or hold fails) | 4×4 at 1.2 ns: −9.3 → **+2.0 ps** (14 cells grown in place, 44 nets rerouted); 2×2 pushed 50 ps: −50 → +11 ps with neighbour pushing; 4×4 at 1.1 ns: hold −3.8 → +13.4 ps (1 buffer); still clean | at 1.7 ns: −49 → −35 ps (13 cells grown, 3 isolation buffers); 1.8 ns meets before any ECO |
 
 Before I/O constraints the ports were ideal (arrival 0, infinite drive), which reported 651 / 587 MHz.
 The systolic array loses only 1% once its inputs are registered. SIMT's 587 MHz relied on
@@ -208,12 +208,15 @@ Red is the post-route critical path.
   extractor adds ε₀·3.9·thickness/spacing per µm for each neighbouring track used by another net
   (silicon dioxide, quiet neighbours, no fringe to neighbours or other layers). With it, timing on
   extracted wires agrees with the global wire model within 0.6% (without it: 3–8% fast).
-- **Post-route ECO: three moves, cheapest first.** When setup fails on extracted wires, critical
-  cells grow into their own row gap; if that is not enough, a second pass lets a cell push up to
+- **Post-route ECO: three setup moves, cheapest first, then hold.** When setup fails on extracted
+  wires, critical cells grow into their own row gap; if that is not enough, a second pass lets a cell push up to
   four row neighbours aside (fewest moved, then least motion); if setup still fails, load
   isolation puts the sinks with ≥ 50 ps to spare behind a `BUF_X1` on the free sites nearest
-  the driver. Every step is judged on extracted timing and only the touched nets are rerouted.
-  Re-extracted WNS, ps:
+  the driver. Hold comes last, because none of the setup moves is hold-checked: flip-flops still
+  failing hold on extracted wires get `BUF_X1` delay chains on the free sites nearest their D pin
+  (the pre-route hold fix re-legalizes every cell, which would break the routing). Every step is
+  judged on extracted timing and only the touched nets are rerouted. On the 4×4 at 1.1 ns, one
+  hold buffer takes WHS from −3.8 to +13.4 ps (setup unchanged). Re-extracted WNS, ps:
 
   | case (before) | in place only | + pushing | + isolation |
   |---|---|---|---|
@@ -240,14 +243,26 @@ Red is the post-route critical path.
   existed for 315 of 454 room-blocked cells on the 4×4 at 1.1 ns, but 21 of its 23 worst-path
   cells were already at maximum size, and on SIMT at 1.7 ns no growth after the first round
   improved WNS. Room was not the limit, so it was removed.
+- **Logic restructuring when gates are maxed out: retiming helps the 4×4, delay targets hurt.**
+  At 1.1 ns, 21 of the 4×4's 23 worst-path cells are at maximum size, so sizing has nothing left.
+  *Delay-driven abc* (`abc -D`) was worse everywhere: Yosys's default Liberty mapping already maps
+  for delay (`-D 1` gives the identical netlist), so a target only licenses area recovery on paths
+  abc times as fast without wires: 4×4 at 1.2 ns 837 → 710 MHz (25 → 40 stages), SIMT at 1.8 ns
+  557 → 553 MHz. *Retiming* (`abc -dff` before mapping, `--retime`) moves registers into the
+  multiply-accumulate: 704 → 1,136 flip-flops, +14.5% cell area, 25 → 13 stages, and the
+  critical path becomes register-to-output (`acc[…]`, against the 30% output budget) because the
+  output registers moved inward. Best 4×4 result 869 MHz at 1.15 ns (−0.4 ps) vs 837 MHz at 1.2 ns
+  (+3.9%); at 1.1 ns 881 vs 835 MHz at 6% less power, since useful skew's 1,058 clock buffers are
+  no longer needed. SIMT's registers have enables, which abc cannot retime (1,110 → 1,109): no
+  gain (568 vs ~571 MHz at 1.7 ns). Off by default for the area and the unregistered outputs.
 - **GPU placement is untested.** `--device cuda` moves global placement's tensors to the GPU, but
   this repository has only been run on CPU; timing and routing have no GPU path.
 - **Clock tree is geometric, not skew-balanced, on purpose.** Median bisection leaves
-  19 / 30 ps of skew. Measured on the routed critical paths, the capturing flip-flop's clock arrives
-  6.7 / 10.3 ps *after* the launching one's: skew is lending the slowest path time. A zero-skew tree
-  would cost ~0.5% fmax, and even fully adverse skew is 1.2–1.4% of the path, with hold margin
+  19 / 30 ps of skew. Measured on the routed critical paths (re-measured after the stable legalization order), the capturing flip-flop's clock arrives
+  6.7 / 9.2 ps *after* the launching one's: skew is lending the slowest path time. A zero-skew tree
+  would cost ~0.5% fmax, and even fully adverse skew is 1.2–1.5% of the path, with hold margin
   above 100 ps. Skew does grow with the die: an 8×8 array (51k cells, 2,688 flip-flops, 272 clock
-  buffers) has 68 ps, but its critical path still sees +1.2 ps. Since zero skew shifts every
+  buffers) has 68 ps, but its critical path still sees +1.7 ps. Since zero skew shifts every
   path's slack by −(capture − launch), it cannot raise WNS above the current critical path's
   slack minus that term: balancing can only lose here. Useful skew, the opposite of balancing,
   is built; it helps where critical paths feed slacker ones (systolic: +17% tightest clock) and
