@@ -15,7 +15,7 @@ from chipflow.layout import _group, congestion_map
 
 ROOT = Path(__file__).resolve().parent.parent
 RUNS = [("systolic", {"clock_ns": 2.0, "label": "TPU-style 4×4 systolic array", "button": "Systolic array"}),
-        ("systolic", {"clock_ns": 1.2, "label": "Systolic array pushed to 1.2 ns (useful skew)", "button": "Systolic @ 1.2 ns"}),
+        ("systolic", {"clock_ns": 1.0, "label": "Systolic array pushed to 1.0 ns (useful skew + sizing)", "button": "Systolic @ 1.0 ns"}),
         ("simt", {"clock_ns": 3.0, "label": "GPU-style SIMT slice, 4 lanes × 2 warps", "button": "SIMT core"})]
 r2 = lambda v: round(float(v), 2)
 
