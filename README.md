@@ -254,7 +254,15 @@ Red is the post-route critical path.
   output registers moved inward. Best 4×4 result 869 MHz at 1.15 ns (−0.4 ps) vs 837 MHz at 1.2 ns
   (+3.9%); at 1.1 ns 881 vs 835 MHz at 6% less power, since useful skew's 1,058 clock buffers are
   no longer needed. SIMT's registers have enables, which abc cannot retime (1,110 → 1,109): no
-  gain (568 vs ~571 MHz at 1.7 ns). Off by default for the area and the unregistered outputs.
+  gain (568 vs ~571 MHz at 1.7 ns). On extracted wires (`--detail`) the 4×4 gain holds and grows:
+  1.15 ns met at 874 MHz (+6 ps, no ECO, 0 shorts/opens) vs 835 MHz at 1.2 ns, **+4.7%**; the
+  register-to-output path carries little wire. *Retiming with the output registers pinned* (flatten
+  first so registers can cross PEs, then exclude the flip-flops driving `acc`; all 384 output bits
+  stay registered) lost: 765 MHz at 1.2 ns, 676 flip-flops. Flattening before mapping alone costs
+  6% (788 MHz: abc maps one PE better than the flat array), and pinning another 3%: the MAC is a
+  loop, `acc ← acc + a·b`, so with `acc` pinned there is nothing to rebalance. The 4×4's gain *is*
+  the `acc` registers moving off the outputs. Off by default for the area and the unregistered
+  outputs.
 - **GPU placement is untested.** `--device cuda` moves global placement's tensors to the GPU, but
   this repository has only been run on CPU; timing and routing have no GPU path.
 - **Clock tree is geometric, not skew-balanced, on purpose.** Median bisection leaves
