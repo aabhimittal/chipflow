@@ -76,7 +76,7 @@ times at 625 MHz instead of 645: the uncertainty alone, as 1.549 + 0.050 ns = 1.
 | Design-rule repair | 97 nets buffered (208 `BUF_X4`); slew/cap violations 17/65 → **0/0** | 235 nets buffered (814 `BUF_X4`, including the instruction ports), 67 drivers upsized; 614/234 → **0/0** |
 | Routed fmax at 2.0 / 3.0 ns | **645 MHz** | **502 MHz** |
 | Hold, worst slack | +0.133 ns, no delay buffers needed | +0.115 ns, none needed |
-| Tightest clock met after routing | **1.2 ns (837 MHz)**: useful skew (1,020 clock buffers) + 424 cells upsized. Sizing alone: 1.4 ns (715 MHz) | **1.8 ns (557 MHz)**: useful skew + sizing; misses 1.7 ns by 51 ps |
+| Tightest clock met after routing | **1.2 ns (837 MHz)**: useful skew (1,020 clock buffers) + 424 cells upsized. Sizing alone: 1.4 ns (715 MHz). With `REG_OUT=1 --retime`: **1.0 ns (1,003 MHz)** | **1.8 ns (557 MHz)**: useful skew + sizing; misses 1.7 ns by 51 ps |
 | Setup repair the flow keeps at 1.4 / 1.9 ns (judged on the finished back end) | sizing: 6.11 mW (the routed estimate equals the final power) instead of useful skew at 6.27 mW | sizing: 239 upsized, 7.73 mW, instead of skew + sizing at 8.24 mW |
 | Critical path | 29 stages, register → signed multiplier → adder → accumulator | 33 stages, issue register → buffer trees → decode → register-file read → ALU |
 | Power at the target clock | 4.18 mW | 5.00 mW |
@@ -261,8 +261,15 @@ Red is the post-route critical path.
   stay registered) lost: 765 MHz at 1.2 ns, 676 flip-flops. Flattening before mapping alone costs
   6% (788 MHz: abc maps one PE better than the flat array), and pinning another 3%: the MAC is a
   loop, `acc ← acc + a·b`, so with `acc` pinned there is nothing to rebalance. The 4×4's gain *is*
-  the `acc` registers moving off the outputs. Off by default for the area and the unregistered
-  outputs.
+  the `acc` registers moving off the outputs. *Registering the outputs one stage later instead*
+  (`REG_OUT=1`: an `acc` register in the top module, which has no logic, so retiming cannot move
+  it; one more cycle of latency) is what pays: with `--retime` the 4×4 meets **1.0 ns at 1,003 MHz**
+  on extracted wires (`--detail`: +3 ps, no ECO, 0 shorts/opens), **+20%** over 835 MHz, and 0.95 ns
+  misses by 0.2 ps (1,052 MHz). The cost: 704 → 1,520 flip-flops, +25% cell area, 9.6 mW at 1.0 ns
+  vs 8.1 mW at 1.2 ns (about the same energy per cycle). `REG_OUT` alone does nothing (836 MHz at
+  1.2 ns): the baseline's critical path is inside a PE. Retiming alone moves the limit to the
+  output budget; the register takes that budget away. Off by default: the area, and the latency
+  is a design decision.
 - **GPU placement is untested.** `--device cuda` moves global placement's tensors to the GPU, but
   this repository has only been run on CPU; timing and routing have no GPU path.
 - **Clock tree is geometric, not skew-balanced, on purpose.** Median bisection leaves
