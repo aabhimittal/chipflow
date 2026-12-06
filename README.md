@@ -61,29 +61,33 @@ python -m chipflow flow --design systolic --sdc designs/systolic_array.sdc --out
 
 [`designs/systolic_array.sdc`](designs/systolic_array.sdc) is a worked example: the same 30% budget written
 as SDC, plus 50 ps of clock uncertainty and a two-cycle multicycle path on the accumulator pins. It
-times at 625 MHz instead of 645: the uncertainty alone, as 1.549 + 0.050 ns = 1.599 ns.
+times at 915 MHz instead of 958: the uncertainty alone, as 1.044 + 0.050 ns = 1.094 ns.
 
 ## Results (CPU, 4 cores, defaults)
 
+The 4×4 defaults to registered outputs (`REG_OUT=1`) and retiming (`--retime`); see *Logic
+restructuring* below. `--no-retime --param REG_OUT=0` gives the earlier array (still 645.4 MHz at
+2.0 ns). Findings further down were measured on that earlier array unless they say otherwise.
+
 | | 4×4 systolic array (INT8 MAC, 24-bit acc) | SIMT slice (4 lanes, 2 warps, 16-bit) |
 |---|---|---|
-| Cells / flip-flops (with input registers) | 12,800 / 704 | 11,065 / 1,110 |
-| Cell area | 16,862 µm² | 17,235 µm² |
+| Cells / flip-flops (with input registers; 4×4 also output registers, retimed) | 14,288 / 1,520 | 11,065 / 1,110 |
+| Cell area | 21,050 µm² | 17,235 µm² |
 | Gate-level verification, before and after back-end edits | 1,024 outputs, 0 mismatches | 50,688 lane outputs, 0 mismatches |
-| Core (60% utilization) | 166 × 167 µm | 169 × 169 µm |
+| Core (60% utilization) | 187 × 188 µm | 169 × 169 µm |
 | I/O budget | 30% of the cycle each side, `BUF_X4` input drivers | same |
-| Clock tree | 68 `CLKBUF_X3`, **skew 19 ps** | 136 `CLKBUF_X3`, **skew 30 ps** |
-| Design-rule repair | 97 nets buffered (208 `BUF_X4`); slew/cap violations 17/65 → **0/0** | 235 nets buffered (814 `BUF_X4`, including the instruction ports), 67 drivers upsized; 614/234 → **0/0** |
-| Routed fmax at 2.0 / 3.0 ns | **645 MHz** | **502 MHz** |
-| Hold, worst slack | +0.133 ns, no delay buffers needed | +0.115 ns, none needed |
-| Tightest clock met after routing | **1.2 ns (837 MHz)**: useful skew (1,020 clock buffers) + 424 cells upsized. Sizing alone: 1.4 ns (715 MHz). With `REG_OUT=1 --retime`: **1.0 ns (1,003 MHz)** | **1.8 ns (557 MHz)**: useful skew + sizing; misses 1.7 ns by 51 ps |
-| Setup repair the flow keeps at 1.4 / 1.9 ns (judged on the finished back end) | sizing: 6.11 mW (the routed estimate equals the final power) instead of useful skew at 6.27 mW | sizing: 239 upsized, 7.73 mW, instead of skew + sizing at 8.24 mW |
-| Critical path | 29 stages, register → signed multiplier → adder → accumulator | 33 stages, issue register → buffer trees → decode → register-file read → ALU |
-| Power at the target clock | 4.18 mW | 5.00 mW |
-| Runtime, whole flow | 12 s | 31 s |
-| Detailed routing (`--detail`) | 13,078 nets on metal2–6: **0 shorts, 0 opens, 0 cut-spacing**, all pins inside their shapes; 139.9 mm, 110k vias; flow 60 s | 12,038 nets: **0 shorts, 0 opens, 0 cut-spacing**, all pins inside their shapes; 201.6 mm, 125k vias; flow 146 s |
-| Timing on extracted wires (with neighbour coupling) | 644.7 MHz (global wire model 645.4) | 499.3 MHz (502.3) |
-| Post-route ECO (`--detail`, when extracted setup or hold fails) | 4×4 at 1.2 ns: −9.3 → **+2.0 ps** (14 cells grown in place, 44 nets rerouted); 2×2 pushed 50 ps: −50 → +11 ps with neighbour pushing; 4×4 at 1.1 ns: hold −3.8 → +13.4 ps (1 buffer); still clean | at 1.7 ns: −49 → −35 ps (13 cells grown, 3 isolation buffers); 1.8 ns meets before any ECO |
+| Clock tree | 136 `CLKBUF_X3`, **skew 19 ps** | 136 `CLKBUF_X3`, **skew 30 ps** |
+| Design-rule repair | 49 nets buffered (148 `BUF_X4`), 4 drivers upsized; slew/cap violations 1/5 → **0/0** | 235 nets buffered (814 `BUF_X4`, including the instruction ports), 67 drivers upsized; 614/234 → **0/0** |
+| Routed fmax at 2.0 / 3.0 ns | **958 MHz** | **502 MHz** |
+| Hold, worst slack | +0.083 ns, no delay buffers needed | +0.115 ns, none needed |
+| Tightest clock met after routing | **1.0 ns (1,003 MHz)**: useful skew (31 clock buffers) + sizing; sizing alone misses it by 2.2 ps, and 1.05 ns needs no repair. Earlier array: 1.2 ns (837 MHz) with 1,020 clock buffers + 424 cells upsized | **1.8 ns (557 MHz)**: useful skew + sizing; misses 1.7 ns by 51 ps |
+| Setup repair the flow keeps at 1.0 / 1.9 ns (judged on the finished back end) | useful skew + sizing: +3.3 ps at 9.64 mW, instead of sizing at −2.2 ps | sizing: 239 upsized, 7.73 mW, instead of skew + sizing at 8.24 mW |
+| Critical path | 17 stages, retimed input register → multiplier partial products (XOR chain) → retimed register inside the PE | 33 stages, issue register → buffer trees → decode → register-file read → ALU |
+| Power at the target clock | 5.04 mW | 5.00 mW |
+| Runtime, whole flow | 14 s | 31 s |
+| Detailed routing (`--detail`) | 14,590 nets on metal2–6: **0 shorts, 0 opens, 0 cut-spacing**, all pins inside their shapes; 160.5 mm, 123k vias; flow 74 s | 12,038 nets: **0 shorts, 0 opens, 0 cut-spacing**, all pins inside their shapes; 201.6 mm, 125k vias; flow 146 s |
+| Timing on extracted wires (with neighbour coupling) | 988.2 MHz (global wire model 958.3) | 499.3 MHz (502.3) |
+| Post-route ECO (`--detail`, when extracted setup or hold fails) | the default meets 1.0 ns before any ECO. Earlier array: 4×4 at 1.2 ns: −9.3 → **+2.0 ps** (14 cells grown in place, 44 nets rerouted); 2×2 pushed 50 ps: −50 → +11 ps with neighbour pushing; 4×4 at 1.1 ns: hold −3.8 → +13.4 ps (1 buffer); still clean | at 1.7 ns: −49 → −35 ps (13 cells grown, 3 isolation buffers); 1.8 ns meets before any ECO |
 
 Before I/O constraints the ports were ideal (arrival 0, infinite drive), which reported 651 / 587 MHz.
 The systolic array loses only 1% once its inputs are registered. SIMT's 587 MHz relied on
@@ -268,8 +272,8 @@ Red is the post-route critical path.
   misses by 0.2 ps (1,052 MHz). The cost: 704 → 1,520 flip-flops, +25% cell area, 9.6 mW at 1.0 ns
   vs 8.1 mW at 1.2 ns (about the same energy per cycle). `REG_OUT` alone does nothing (836 MHz at
   1.2 ns): the baseline's critical path is inside a PE. Retiming alone moves the limit to the
-  output budget; the register takes that budget away. Off by default: the area, and the latency
-  is a design decision.
+  output budget; the register takes that budget away. It is now the 4×4's default (SIMT keeps
+  `--retime` off: nothing retimes there); `--no-retime --param REG_OUT=0` restores the old array.
 - **GPU placement is untested.** `--device cuda` moves global placement's tensors to the GPU, but
   this repository has only been run on CPU; timing and routing have no GPU path.
 - **Clock tree is geometric, not skew-balanced, on purpose.** Median bisection leaves

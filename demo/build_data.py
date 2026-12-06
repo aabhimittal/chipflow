@@ -15,14 +15,14 @@ from chipflow.layout import _group, congestion_map
 
 ROOT = Path(__file__).resolve().parent.parent
 RUNS = [("systolic", {"clock_ns": 2.0, "label": "TPU-style 4×4 systolic array", "button": "Systolic array"}),
-        ("systolic", {"clock_ns": 1.2, "label": "Systolic array pushed to 1.2 ns (useful skew)", "button": "Systolic @ 1.2 ns"}),
+        ("systolic", {"clock_ns": 1.0, "label": "Systolic array pushed to 1.0 ns (useful skew + sizing)", "button": "Systolic @ 1.0 ns"}),
         ("simt", {"clock_ns": 3.0, "label": "GPU-style SIMT slice, 4 lanes × 2 warps", "button": "SIMT core"})]
 r2 = lambda v: round(float(v), 2)
 
 
 def export(key: str, spec: dict) -> dict:
     a = argparse.Namespace(design=key, verilog=None, top=None, param=None, clock_ns=spec["clock_ns"],
-                           util=0.6, seed=0, routability_rounds=2, sdc=None, detail=False, retime=False, device="cpu", useful_skew=True, timing_driven=True, size=True, cts=True, buffer=True, io=True, io_budget=0.3, input_driver="BUF_X4", output_load=4.0, out=str(ROOT / "runs" / f"demo_{key}_{spec['clock_ns']}"))
+                           util=0.6, seed=0, routability_rounds=2, sdc=None, detail=False, retime=None, device="cpu", useful_skew=True, timing_driven=True, size=True, cts=True, buffer=True, io=True, io_budget=0.3, input_driver="BUF_X4", output_load=4.0, out=str(ROOT / "runs" / f"demo_{key}_{spec['clock_ns']}"))
     rep, ctx = cli.flow(a)
     net, lib, pl, rt, t = ctx["net"], ctx["lib"], ctx["pl"], ctx["route"], ctx["sta"]
     types = sorted({typ for _, typ in net.cells})

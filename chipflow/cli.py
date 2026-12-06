@@ -49,10 +49,11 @@ def flow(a):
     for kv in a.param or []:
         k, v = kv.split("=")
         params[k] = int(v)
-    rep = {"design": top, "params": params}
+    retime = a.retime if a.retime is not None else bool(spec and spec.get("retime"))
+    rep = {"design": top, "params": params, "retime": retime}
 
     log(f"[1/8] synthesis: {top} {params}")
-    net, rep["synth"] = synth.synthesize(sources, top, params, out, retime=a.retime)
+    net, rep["synth"] = synth.synthesize(sources, top, params, out, retime=retime)
     if a.sdc:   # constraints file; its create_clock sets the period unless --clock-ns is given
         net.io, period = sdc.read(a.sdc, net, lib)
         a.clock_ns = a.clock_ns or period or 2.0
@@ -265,8 +266,9 @@ def main(argv=None):
                    help="track assignment + detailed routing on metal2-6, wires in the DEF (about 4x the flow's runtime)")
     f.add_argument("--useful-skew", action=argparse.BooleanOptionalAction, default=True,
                    help="when setup fails, delay capture clocks of critical flip-flops (before sizing)")
-    f.add_argument("--retime", action=argparse.BooleanOptionalAction, default=False,
-                   help="retime flip-flops in synthesis (more flip-flops and area; outputs may lose their registers)")
+    f.add_argument("--retime", action=argparse.BooleanOptionalAction, default=None,
+                   help="retime flip-flops in synthesis (more flip-flops and area; outputs may lose their registers "
+                        "unless registered at the edge). Default: on for the systolic array, off otherwise")
     f.add_argument("--io", action=argparse.BooleanOptionalAction, default=True, help="time ports with I/O constraints")
     f.add_argument("--io-budget", type=float, default=0.3, help="input and output delay as a fraction of the clock period")
     f.add_argument("--input-driver", default="BUF_X4", help="library cell assumed to drive each input port")
